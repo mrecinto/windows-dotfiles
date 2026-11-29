@@ -31,6 +31,9 @@ internal static partial class CycleWindows
     [DllImport("user32.dll")]
     private static extern bool SetProcessDpiAwarenessContext(IntPtr context);
 
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmFlush();
+
     [DllImport("user32.dll")]
     private static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y,
         int width, int height, uint flags);
@@ -582,7 +585,10 @@ internal static partial class CycleWindows
                     backdrop = new ScratchpadBackdrop(bounds, liveBackdrop, display, frames);
                     backdrop.TrackScratchpadWindows(name, windows);
                     backdrop.PresentWorkspaceBackdrop();
+                    // Paint the captured workspace before GlazeWM hides the real windows.
                     backdrop.Show();
+                    backdrop.Update();
+                    DwmFlush();
 
                     Request(socket, token, "command focus --workspace " + name);
                     switched = true;
