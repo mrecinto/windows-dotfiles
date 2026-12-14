@@ -253,12 +253,54 @@ internal static class HideBar
         }
     }
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
+
+    private static bool HasClass(IntPtr window, string name)
+    {
+        var buffer = new StringBuilder(64);
+        return GetClassName(window, buffer, buffer.Capacity) > 0 && buffer.ToString() == name;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+
+    // Changing workspace can end the native title-bar move loop. Resume only
+    // the interrupted foreground window while the original press is held.
+    private static void ResumeMove(IntPtr window)
+    {
+        // Wait through the transient focus change while GlazeWM retiles.
+        var elapsed = Stopwatch.StartNew();
+        var timer = new System.Windows.Forms.Timer { Interval = 16 };
+        timer.Tick += (sender, args) =>
+        {
+            bool held = GetAsyncKeyState(1) < 0 && GetAsyncKeyState(27) >= 0;
+            if (held && elapsed.ElapsedMilliseconds < 900 &&
+                (elapsed.ElapsedMilliseconds < 300 || GetForegroundWindow() != window)) return;
+            timer.Dispose();
+            Point cursor;
+            if (held && GetForegroundWindow() == window && GetCursorPos(out cursor))
+            {
+                const uint captionDown = 0xA1; // WM_NCLBUTTONDOWN
+                const int caption = 2; // HTCAPTION
+                PostMessage(window, captionDown, new IntPtr(caption),
+                    new IntPtr((cursor.Y << 16) | (cursor.X & 0xffff)));
+            }
+        };
+        timer.Start();
+    }
+
     private static void WatchWindowEvents(IntPtr bar)
     {
-        const uint moveStart = 10, moveEnd = 11;
+        const uint captureStart = 8, captureEnd = 9, moveStart = 10, moveEnd = 11;
+        var oleCapture = IntPtr.Zero;
         var moving = IntPtr.Zero;
         var initial = new Rect();
         var hovering = false;
+        var overBar = new Stopwatch();
         var moved = false;
         var timer = new System.Windows.Forms.Timer { Interval = 16 };
 
@@ -276,8 +318,9 @@ internal static class HideBar
                 cursor.X >= bounds.Left && cursor.X < bounds.Right &&
                 cursor.Y >= bounds.Top && cursor.Y < bounds.Bottom)
             {
-                Notify((drop ? "drop " : "drag ") + moving.ToInt64() + " " +
+                Notify((oleCapture != IntPtr.Zero ? "ole" : "") + (drop ? "drop " : "drag ") + moving.ToInt64() + " " +
                     (cursor.X - bounds.Left) + " " + (cursor.Y - bounds.Top));
+                if (!hovering) overBar.Restart();
                 hovering = !drop;
             }
             else if (hovering)
@@ -290,24 +333,58 @@ internal static class HideBar
         timer.Tick += (sender, args) => report(false);
         WinEvent callback = (hook, kind, window, obj, child, thread, time) =>
         {
-            if (kind == moveStart && GetAsyncKeyState(1) < 0 &&
+            // AltSnap consumes the mouse press but still emits move/size events.
+            // Both paths must pass the translation check above (Alt+right resizes).
+            const int leftButton = 1, alt = 0x12;
+            // Observe the Windows OLE capture window without taking ownership
+            // of the drop. The source app retains its native drag behavior.
+            if (kind == captureStart && moving == IntPtr.Zero && GetAsyncKeyState(leftButton) < 0 &&
+                HasClass(window, "CLIPBRDWNDCLASS"))
+            {
+                var source = GetForegroundWindow();
+                uint pid;
+                GetWindowThreadProcessId(source, out pid);
+                if (source == IntPtr.Zero || !IsOwnedBy(window, pid)) return;
+                oleCapture = window;
+                moving = source;
+                moved = true;
+                Notify("olestart " + source.ToInt64());
+                timer.Start();
+            }
+            else if (kind == moveStart &&
+                (GetAsyncKeyState(leftButton) < 0 || GetAsyncKeyState(alt) < 0) &&
                 GetWindowRect(window, out initial))
             {
+                oleCapture = IntPtr.Zero;
                 moved = false;
                 moving = window;
                 timer.Start();
             }
-            else if (kind == moveEnd && moving != IntPtr.Zero && window == moving)
+            else if (moving != IntPtr.Zero && (oleCapture != IntPtr.Zero
+                ? kind == captureEnd && window == oleCapture
+                : kind == moveEnd && window == moving))
             {
                 timer.Stop();
-                if (GetAsyncKeyState(1) >= 0) report(true);
+                if (GetAsyncKeyState(leftButton) >= 0)
+                {
+                    report(true);
+                    // A hover transfer can finish away from the bar.
+                    if (oleCapture == IntPtr.Zero) Notify("released " + moving.ToInt64());
+                }
+                else if (hovering && oleCapture == IntPtr.Zero && GetAsyncKeyState(27) >= 0)
+                {
+                    Notify("interrupted " + moving.ToInt64());
+                    if (overBar.ElapsedMilliseconds >= 1000 && GetForegroundWindow() != moving)
+                        ResumeMove(moving);
+                }
                 if (hovering) Notify("leave");
                 hovering = false;
                 moving = IntPtr.Zero;
+                oleCapture = IntPtr.Zero;
             }
         };
         var attention = new AttentionListener();
-        SetWinEventHook(moveStart, moveEnd, IntPtr.Zero, callback, 0, 0, 0);
+        SetWinEventHook(captureStart, moveEnd, IntPtr.Zero, callback, 0, 0, 0);
         System.Windows.Forms.Application.Run();
         GC.KeepAlive(attention);
         GC.KeepAlive(callback);

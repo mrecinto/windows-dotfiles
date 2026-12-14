@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Windows.Forms;
 using System.Linq;
 using System.Net.WebSockets;
@@ -75,6 +76,11 @@ internal static partial class CycleWindows
             if (args[0] == "--stash") return StashSpecialWorkspace(ScratchpadWorkspace);
             if (args[0] == RecentOnMonitor) return SwitchRecentWorkspace();
         }
+        if (args.Length == 2 && args[0] == "--close-workspace")
+        {
+            Guid target;
+            return Guid.TryParse(args[1], out target) ? CloseWorkspace(target.ToString()) : 2;
+        }
         if (args.Length == 2 && IsSpecialWorkspace(args[1]))
         {
             if (args[0] == "--special") return RunScratchpad(args[1]);
@@ -118,8 +124,15 @@ internal static partial class CycleWindows
                 {
                     var monitor = ScratchpadMonitors(socket, token).Single(m => Equals(m["hasFocus"], true));
                     var name = Prefix(monitor) + (destination ?? args[1]);
-                    if (send || bringWorkspace)
-                        Request(socket, token, "command " + (send ? "move" : "focus") + " --workspace " + name);
+                    if (send)
+                    {
+                        var sourceWorkspace = ScratchpadChildren(monitor).First(w => Equals(w["isDisplayed"], true));
+                        var focused = ScratchpadQuery(socket, token, "focused", "focused");
+                        if (Equals(focused["type"], "window"))
+                            SendToWorkspace(socket, token, sourceWorkspace, focused, name);
+                    }
+                    else if (bringWorkspace)
+                        Request(socket, token, "command focus --workspace " + name);
                     else
                         WithWorkspaceLock(() => HandleWorkspaceWindows(socket, token, name));
                 }
@@ -167,12 +180,20 @@ internal static partial class CycleWindows
     private static bool IsSlot(string name)
     {
         int number;
-        return int.TryParse(name, out number) && number >= 1 && number <= 10 && name == number.ToString();
+        return int.TryParse(name, out number) && number >= 0 && number <= 10 && name == number.ToString();
     }
 
     private static bool IsLocal(string name)
     {
         return !string.IsNullOrEmpty(name) && (name[0] == 'L' || name[0] == 'R') && IsSlot(name.Substring(1));
+    }
+
+    // Slot 0 is addressable by shortcut but never allocated or renumbered.
+    private static readonly IEnumerable<int> AutomaticSlots = Enumerable.Range(1, 10);
+
+    private static bool IsAutomaticWorkspace(string name)
+    {
+        return IsLocal(name) && name.Substring(1) != "0";
     }
 
     private static string Prefix(Dictionary<string, object> monitor)
@@ -205,7 +226,7 @@ internal static partial class CycleWindows
                 y >= 36 * Convert.ToDouble(target["scaleFactor"] ?? 1)) return;
         }
         var prefix = Prefix(target);
-        var free = Enumerable.Range(1, 10).Select(n => prefix + n)
+        var free = AutomaticSlots.Select(n => prefix + n)
             .FirstOrDefault(n => !monitors.Any(m => WorkspaceOnMonitor(m, n) != null));
         if (free == null) return;
         var command = "command --id " + Guid.Parse((string)workspace["id"]);
@@ -223,14 +244,6 @@ internal static partial class CycleWindows
     private static void BringWorkspace(ClientWebSocket socket, CancellationToken token, string name,
         Dictionary<string, object>[] monitors = null)
     {
-        if (name == "G")
-        {
-            var alreadyFocused = FocusedGamingMonitor(socket, token);
-            Request(socket, token, "command focus --workspace G");
-            if (alreadyFocused != null && !RequestGamingRefocus()) FocusGameOnMonitor(alreadyFocused);
-            return;
-        }
-
         var useFocusedDisplay = monitors != null;
         monitors = monitors ?? ScratchpadMonitors(socket, token);
         var focused = Array.Find(monitors, monitor => Equals(monitor["hasFocus"], true));
@@ -326,7 +339,7 @@ internal static partial class CycleWindows
 
     private static bool IsReturnWorkspace(string name)
     {
-        return name == "G" || IsLocal(name);
+        return IsLocal(name);
     }
 
     private static string DirectionToMonitor(Dictionary<string, object>[] monitors,
@@ -383,7 +396,140 @@ internal static partial class CycleWindows
 
     private const string CloseWorkspaceMutex = @"Local\GlazeWM-CloseWorkspace";
 
-    private static bool ConfirmWorkspaceClose(string name, int count, Rectangle monitor)
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr wParam,
+        IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+
+    [DllImport("user32.dll")]
+    private static extern bool SystemParametersInfo(uint action, uint param, out int value, uint flags);
+
+    [DllImport("user32.dll", EntryPoint = "GetClassLongPtrW")]
+    private static extern IntPtr GetClassIcon(IntPtr window, int index);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    private static Bitmap WorkspaceIcon(Dictionary<string, object> app)
+    {
+        // Request a borrowed window icon with a timeout so a hung app cannot block closing.
+        IntPtr icon;
+        var window = new IntPtr(Convert.ToInt64(app["handle"]));
+        if (SendMessageTimeout(window, 0x7F, new IntPtr(1), IntPtr.Zero, 2, 40, out icon)
+            == IntPtr.Zero) icon = IntPtr.Zero;
+        if (icon == IntPtr.Zero && IntPtr.Size == 8) icon = GetClassIcon(window, -14);
+        if (icon == IntPtr.Zero)
+            SendMessageTimeout(window, 0x7F, new IntPtr(2), IntPtr.Zero, 2, 40, out icon);
+        try
+        {
+            if (icon != IntPtr.Zero) return Icon.FromHandle(icon).ToBitmap();
+            uint pid;
+            if (GetWindowThreadProcessId(window, out pid) == 0) return null;
+            using (var process = System.Diagnostics.Process.GetProcessById((int)pid))
+            using (var fileIcon = Icon.ExtractAssociatedIcon(process.MainModule.FileName))
+                return fileIcon == null ? null : fileIcon.ToBitmap();
+        }
+        catch (ArgumentException) { return null; }
+        catch (System.ComponentModel.Win32Exception) { return null; }
+        catch (InvalidOperationException) { return null; }
+        catch (IOException) { return null; }
+    }
+
+    // Freeze just the dialog area. Downsampling removes legible detail before
+    // we tint the background, and the original pixels are discarded immediately.
+    private static Bitmap FrostedSurface(Rectangle bounds, Color background, Color accent)
+    {
+        var surface = new Bitmap(bounds.Width, bounds.Height);
+        using (var canvas = Graphics.FromImage(surface))
+        {
+            canvas.Clear(background);
+            if (SystemInformation.HighContrast) return surface;
+            try
+            {
+                using (var sample = new Bitmap(bounds.Width, bounds.Height))
+                using (var reduced = new Bitmap(24, 11))
+                {
+                    using (var capture = Graphics.FromImage(sample))
+                        capture.CopyFromScreen(bounds.Location, System.Drawing.Point.Empty, bounds.Size);
+                    using (var blur = Graphics.FromImage(reduced))
+                    {
+                        blur.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        blur.DrawImage(sample, 0, 0, reduced.Width, reduced.Height);
+                    }
+                    canvas.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    canvas.DrawImage(reduced, -20, -20, bounds.Width + 40, bounds.Height + 40);
+                }
+            }
+            catch (System.ComponentModel.Win32Exception) { canvas.Clear(background); }
+
+            var area = new Rectangle(System.Drawing.Point.Empty, bounds.Size);
+            using (var tint = new LinearGradientBrush(area, Color.FromArgb(166, background),
+                Color.FromArgb(209, background), 90f))
+            using (var sheen = new LinearGradientBrush(area, Color.FromArgb(50, accent),
+                Color.FromArgb(3, accent), 38f))
+            {
+                canvas.FillRectangle(tint, area);
+                canvas.FillRectangle(sheen, area);
+            }
+        }
+        return surface;
+    }
+
+    private sealed class GlassButton : Button
+    {
+        public bool Primary;
+        public Color Accent;
+        private bool pressed;
+
+        public GlassButton()
+        {
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            SetStyle(ControlStyles.Opaque, true);
+            DoubleBuffered = true;
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            pressed = e.Button == MouseButtons.Left;
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            pressed = false;
+            base.OnMouseCaptureChanged(e);
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var hover = ClientRectangle.Contains(PointToClient(Cursor.Position));
+            var fill = Primary ? Accent : Color.FromArgb(hover ? 49 : 26, Color.White);
+            var g = e.Graphics;
+            // Repaint the entire rectangular buffer, including the pill corners.
+            // A transparent Button can otherwise reuse pixels from another control.
+            g.Clear(Parent.BackColor);
+            if (Parent.BackgroundImage != null)
+                g.DrawImageUnscaled(Parent.BackgroundImage, -Left, -Top);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var shape = RoundedOutline(this, Height / 2 - 1))
+            using (var body = new SolidBrush(fill))
+            using (var shine = new LinearGradientBrush(ClientRectangle,
+                Color.FromArgb(pressed ? 0 : hover ? 67 : 35, Color.White),
+                Color.FromArgb(pressed ? 55 : 4, Color.Black), 90f))
+            using (var edge = new Pen(!Primary && (Focused || hover) ? Accent : Color.FromArgb(85, Color.White)))
+            {
+                g.FillPath(body, shape);
+                g.FillPath(shine, shape);
+                g.DrawPath(edge, shape);
+            }
+            TextRenderer.DrawText(g, Text, Font, ClientRectangle, ForeColor,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
+    }
+
+    private static bool ConfirmWorkspaceClose(string name, List<Dictionary<string, object>> windows,
+        Rectangle monitor, double scale)
     {
         Application.EnableVisualStyles();
         var palette = BarPalette();
@@ -392,50 +538,81 @@ internal static partial class CycleWindows
         var background = color("background", "#11140f");
         var text = color("on_background", "#e1e4da");
         var accent = color("primary", "#a4d396");
-        var outline = color("surface_variant", "#43483f");
-        using (var font = new Font("JetBrainsMono NFM", 16f, GraphicsUnit.Pixel))
+        var onAccent = color("on_primary", "#10380c");
+
+        Func<int, int> px = value => (int)Math.Round(value * scale);
+        var apps = windows.GroupBy(w => (string)w["processName"], StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.First()).ToArray();
+        var heading = windows.Count == 1 ? "Close this window?" : "Close " + windows.Count + " windows?";
+        int animations;
+        var animate = SystemParametersInfo(0x1042, 0, out animations, 0) && animations != 0;
+        using (var font = new Font("JetBrainsMono NFM", px(14), GraphicsUnit.Pixel))
         using (var bold = new Font(font, FontStyle.Bold))
+        using (var headingFont = new Font(font.FontFamily, px(19), FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var fade = new System.Windows.Forms.Timer { Interval = 15 })
         using (var dialog = new Form {
             Text = "Close workspace " + name + "?",
             FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false,
             TopMost = true, KeyPreview = true, BackColor = background, ForeColor = text,
-            StartPosition = FormStartPosition.Manual, ClientSize = new Size(390, 148),
-            Font = font
+            StartPosition = FormStartPosition.Manual, AutoScaleMode = AutoScaleMode.None,
+            ClientSize = new Size(px(388), px(176)), Font = font
         })
         {
-            var yes = new Button { Text = "Yes (y)", DialogResult = DialogResult.Yes,
-                BackColor = accent, ForeColor = color("on_primary", "#10380c"), Font = bold,
-                Bounds = new Rectangle(22, 90, 169, 36) };
-            var no = new Button { Text = "No (n)", DialogResult = DialogResult.No,
-                Bounds = new Rectangle(199, 90, 169, 36) };
-            foreach (var button in new[] { yes, no })
-            {
-                button.FlatStyle = FlatStyle.Flat;
-                button.FlatAppearance.BorderSize = 0;
-                button.FlatAppearance.MouseOverBackColor = button.BackColor;
-                button.FlatAppearance.MouseDownBackColor = outline;
-                using (var shape = RoundedOutline(button, 4)) button.Region = new Region(shape);
-                button.Paint += (sender, e) =>
-                {
-                    var hover = button.ClientRectangle.Contains(button.PointToClient(Cursor.Position));
-                    using (var pen = new Pen(hover || button.Focused ? accent : outline))
-                    using (var shape = RoundedOutline(button, 4))
-                        e.Graphics.DrawPath(pen, shape);
-                };
-            }
-            using (var shape = RoundedOutline(dialog, 9)) dialog.Region = new Region(shape);
+            var yes = new GlassButton { Primary = true, Accent = accent, Text = "Close (y)", DialogResult = DialogResult.Yes,
+                ForeColor = onAccent, Font = bold,
+                Bounds = new Rectangle(px(256), px(118), px(110), px(36)) };
+            var no = new GlassButton { Accent = accent, ForeColor = text, Text = "Cancel (n)", DialogResult = DialogResult.No,
+                Bounds = new Rectangle(px(132), px(118), px(116), px(36)) };
             dialog.Paint += (sender, e) =>
             {
-                using (var shape = RoundedOutline(dialog, 9))
-                using (var pen = new Pen(accent)) e.Graphics.DrawPath(pen, shape);
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var shape = RoundedOutline(dialog, px(20)))
+                using (var rim = new LinearGradientBrush(dialog.ClientRectangle,
+                    Color.FromArgb(155, Color.White), Color.FromArgb(48, accent), 78f))
+                using (var pen = new Pen(rim, px(2))) e.Graphics.DrawPath(pen, shape);
             };
-            dialog.Controls.AddRange(new Control[] { yes, no, new Label {
-                Bounds = new Rectangle(22, 18, 350, 28), Font = bold, ForeColor = accent,
-                Text = "Close workspace " + name + "?"
+
+            // Mirror the tab's number and distinct apps, with room for a readable summary.
+            var icons = apps.Take(5).Select(WorkspaceIcon).Where(icon => icon != null).ToArray();
+            dialog.Disposed += (sender, e) => { foreach (var icon in icons) icon.Dispose(); };
+            var tab = new Panel { BackColor = accent, ForeColor = onAccent,
+                Bounds = new Rectangle(px(22), px(58), px(30 + (name.Length - 1) * 10 + icons.Length * 20), px(28)) };
+            using (var shape = RoundedOutline(tab, px(7))) tab.Region = new Region(shape);
+            tab.Paint += (sender, e) =>
+            {
+                var labelWidth = tab.Width - px(20 * icons.Length);
+                TextRenderer.DrawText(e.Graphics, name, bold, new Rectangle(0, 0, labelWidth, tab.Height),
+                    onAccent, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                for (int i = 0; i < icons.Length; i++)
+                    e.Graphics.DrawImage(icons[i], labelWidth + px(20 * i), px(6), px(16), px(16));
+            };
+            var summary = string.Join(", ", apps.Select(app => (string)app["processName"]));
+            int extra = Math.Min(px(120), Math.Max(0,
+                TextRenderer.MeasureText(summary, font).Width + tab.Right + px(36) - dialog.ClientSize.Width));
+            dialog.ClientSize = new Size(dialog.ClientSize.Width + extra, dialog.ClientSize.Height);
+            yes.Left += extra;
+            no.Left += extra;
+            using (var shape = RoundedOutline(dialog, px(20))) dialog.Region = new Region(shape);
+            dialog.Controls.AddRange(new Control[] { yes, no, tab, new Label {
+                BackColor = Color.Transparent, Bounds = new Rectangle(px(19), px(17), px(350), px(32)), Font = headingFont,
+                TextAlign = ContentAlignment.MiddleLeft, Text = heading
             }, new Label {
-                Bounds = new Rectangle(22, 49, 350, 28),
-                Text = count + (count == 1 ? " window" : " windows")
+                BackColor = Color.Transparent, Bounds = new Rectangle(tab.Right + px(8), tab.Top, px(358) + extra - tab.Right, tab.Height),
+                TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true, UseMnemonic = false,
+                Text = summary
             } });
+            if (animate)
+            {
+                dialog.Opacity = 0;
+                var clock = new System.Diagnostics.Stopwatch();
+                dialog.Shown += (sender, e) => { clock.Start(); fade.Start(); };
+                fade.Tick += (sender, e) =>
+                {
+                    var progress = Math.Min(1, clock.Elapsed.TotalMilliseconds / 300);
+                    dialog.Opacity = 1 - Math.Pow(1 - progress, 3);
+                    if (progress >= 1) fade.Stop();
+                };
+            }
             dialog.AcceptButton = yes;
             dialog.CancelButton = no;
             dialog.KeyDown += (sender, e) =>
@@ -447,6 +624,10 @@ internal static partial class CycleWindows
             };
             dialog.Location = new System.Drawing.Point(monitor.X + (monitor.Width - dialog.Width) / 2,
                 monitor.Y + (monitor.Height - dialog.Height) / 2);
+            var glass = FrostedSurface(dialog.Bounds, background, accent);
+            dialog.BackgroundImageLayout = ImageLayout.None;
+            dialog.BackgroundImage = glass;
+            dialog.Disposed += (sender, e) => glass.Dispose();
             // An ignored GlazeWM window needs native keyboard focus as well as TopMost.
             using (var retry = new System.Windows.Forms.Timer { Interval = 50 })
             {
@@ -476,7 +657,7 @@ internal static partial class CycleWindows
         }
     }
 
-    private static int CloseWorkspace()
+    private static int CloseWorkspace(string targetId = null)
     {
         SetProcessDpiAwarenessContext(new IntPtr(-4));
         bool first;
@@ -486,20 +667,27 @@ internal static partial class CycleWindows
             try
             {
                 var bounds = Rectangle.Empty;
-                string id = null, name = null;
+                double scale = 1;
+                string id = null, name = null, monitorId = null;
                 var windows = new List<Dictionary<string, object>>();
                 WithScratchpadConnection((socket, token) =>
                 {
-                    var monitor = ScratchpadMonitors(socket, token).Single(m => Equals(m["hasFocus"], true));
-                    var active = ScratchpadChildren(monitor).Single(w => Equals(w["hasFocus"], true));
+                    // Alt+Q follows focus. Middle-click targets the exact tab even in the background.
+                    var monitors = ScratchpadMonitors(socket, token);
+                    var active = monitors.SelectMany(ScratchpadChildren).FirstOrDefault(w =>
+                        targetId == null ? Equals(w["hasFocus"], true) : Equals(w["id"], targetId));
+                    if (active == null) return;
                     name = (string)active["name"];
-                    if (!IsLocal(name)) return;
+                    if (!IsLocal(name) && !(targetId != null && IsSpecialWorkspace(name))) return;
+                    monitorId = (string)active["parentId"];
+                    var monitor = monitors.Single(m => Equals(m["id"], monitorId));
                     id = (string)active["id"];
+                    scale = Convert.ToDouble(monitor["scaleFactor"]);
                     bounds = new Rectangle(Convert.ToInt32(monitor["x"]), Convert.ToInt32(monitor["y"]),
                         Convert.ToInt32(monitor["width"]), Convert.ToInt32(monitor["height"]));
                     CollectWindows(active, windows, true);
                 });
-                if (id == null || (windows.Count > 0 && !ConfirmWorkspaceClose(name.Substring(1), windows.Count, bounds)))
+                if (id == null || (windows.Count > 0 && !ConfirmWorkspaceClose(IsLocal(name) ? name.Substring(1) : name, windows, bounds, scale)))
                     return 0;
 
                 // Recheck the exact set after confirmation. Never close a newly arrived window.
@@ -509,27 +697,39 @@ internal static partial class CycleWindows
                     for (int attempt = 0; attempt < 18; attempt++)
                     {
                         var monitors = ScratchpadMonitors(socket, token);
-                        var monitor = monitors.FirstOrDefault(m => Equals(m["hasFocus"], true));
+                        var monitor = monitors.FirstOrDefault(m => Equals(m["id"], monitorId));
                         if (monitor == null) return;
                         var active = ScratchpadChildren(monitor).FirstOrDefault(w =>
-                            Equals(w["id"], id) && Equals(w["name"], name) && Equals(w["hasFocus"], true));
+                            Equals(w["id"], id) && Equals(w["name"], name) &&
+                            (targetId != null || Equals(w["hasFocus"], true)));
                         if (active == null) return;
                         var remaining = new List<Dictionary<string, object>>();
                         CollectWindows(active, remaining, true);
                         if (remaining.Count == 0)
                         {
-                            // Leaving an empty numbered workspace lets GlazeWM retire it.
+                            if (!Equals(active["isDisplayed"], true)) return;
+                            if (IsSpecialWorkspace(name) && IsOverlayMonitor(monitor) && RequestBackdropClose())
+                                return;
+
+                            // Retire a displayed tab without stealing focus from the other monitor.
+                            var previous = monitors.SelectMany(ScratchpadChildren)
+                                .FirstOrDefault(w => Equals(w["hasFocus"], true) && !Equals(w["id"], id));
                             var local = ScratchpadChildren(monitor).Where(w => !Equals(w["id"], id))
                                 .ToDictionary(w => (string)w["id"], w => (string)w["name"]);
                             var next = ((object[])monitor["childFocusOrder"]).Cast<string>()
                                 .Where(local.ContainsKey).Select(key => local[key])
-                                .FirstOrDefault(IsLocal);
+                                .FirstOrDefault(IsAutomaticWorkspace);
                             if (next == null)
                             {
                                 var used = monitors.SelectMany(ScratchpadChildren).Select(w => (string)w["name"]);
-                                next = Enumerable.Range(1, 10).Select(n => Prefix(monitor) + n).Except(used).FirstOrDefault();
+                                next = AutomaticSlots.Select(n => Prefix(monitor) + n).Except(used).FirstOrDefault();
                             }
-                            if (next != null) Request(socket, token, "command focus --workspace " + next);
+                            if (next != null)
+                            {
+                                Request(socket, token, "command focus --workspace " + next);
+                                if (previous != null)
+                                    Request(socket, token, "command focus --container-id " + Guid.Parse((string)previous["id"]));
+                            }
                             return;
                         }
                         if (attempt == 0)
@@ -568,7 +768,7 @@ internal static partial class CycleWindows
     {
         var prefix = Prefix(monitor);
         return ScratchpadChildren(monitor)
-            .Where(w => IsLocal((string)w["name"]) && ((string)w["name"]).StartsWith(prefix))
+            .Where(w => IsAutomaticWorkspace((string)w["name"]) && ((string)w["name"]).StartsWith(prefix))
             .OrderBy(w => int.Parse(((string)w["name"]).Substring(1)));
     }
 
@@ -702,6 +902,15 @@ internal static partial class CycleWindows
         return null;
     }
 
+    private static void SendToWorkspace(ClientWebSocket socket, CancellationToken token,
+        Dictionary<string, object> source, Dictionary<string, object> window, string destination)
+    {
+        ScratchpadWindowCommand(socket, token, window, "move --workspace " + destination);
+        if (IsSpecialWorkspace((string)source["name"]) && IsLocal(destination) &&
+            Equals(((Dictionary<string, object>)window["state"])["type"], "floating"))
+            ScratchpadWindowCommand(socket, token, window, "set-tiling");
+    }
+
     private static void MoveWindows(ClientWebSocket socket, CancellationToken token,
         Dictionary<string, object> workspace, List<Dictionary<string, object>> windows, string destination)
     {
@@ -717,7 +926,7 @@ internal static partial class CycleWindows
         }
 
         foreach (var window in windows)
-            Request(socket, token, "command --id " + Guid.Parse((string)window["id"]) + " move --workspace " + destination);
+            SendToWorkspace(socket, token, workspace, window, destination);
         Request(socket, token, "command focus --workspace " + destination);
     }
 

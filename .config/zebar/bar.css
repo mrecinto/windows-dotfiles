@@ -103,15 +103,55 @@ button.drop-target {
 #new-workspace { font-size: 20px; line-height: 1; }
 #theme-toggle { font-family: "Segoe UI Symbol", sans-serif; }
 #theme-toggle:disabled { cursor: default; opacity: 0.6; }
-#empty-workspaces, #special-workspaces {
+#special-group {
+  display: flex;
+  align-items: center;
+  gap: inherit;
+  height: 100%;
+}
+#special .spark {
+  display: inline-grid;
+  place-items: center;
+  width: 1em;
+  height: 1em;
+  line-height: 1;
+  pointer-events: none;
+}
+#special[aria-expanded="true"] {
+  border-color: var(--surface-tint);
+  color: var(--primary);
+}
+#special[aria-expanded="true"] .spark { transform: rotate(225deg); }
+@media (prefers-reduced-motion: no-preference) {
+  #special .spark { transition: transform 300ms cubic-bezier(.2,.8,.2,1); }
+  #special-workspaces {
+    transition: clip-path 230ms cubic-bezier(.1,.9,.2,1),
+                translate 230ms cubic-bezier(.1,.9,.2,1), opacity 130ms ease-out,
+                display 230ms allow-discrete;
+    clip-path: inset(0 round 6px);
+    translate: 0;
+    opacity: 1;
+  }
+  #special-workspaces[hidden] {
+    clip-path: inset(0 100% 0 0 round 6px);
+    translate: -8px;
+    opacity: 0;
+    transition: clip-path 130ms ease-in, translate 130ms ease-in,
+                opacity 130ms ease-in, display 130ms allow-discrete;
+  }
+  @starting-style {
+    #special-workspaces:not([hidden]) {
+      clip-path: inset(0 100% 0 0 round 6px);
+      translate: -8px;
+      opacity: 0;
+    }
+  }
+}
+#special-workspaces {
   gap: 2px;
   font-size: 14px;
-  background: var(--background);
-  border-radius: 6px;
-  border: 1px solid var(--surface-variant);
 }
-#empty-workspaces button, #special-workspaces button { min-width: 24px; padding: 0 5px; }
-.bar:has(#empty-workspaces:not([hidden])) #focused-window,
+#special-workspaces button { min-width: 24px; padding: 0 5px; }
 .bar:has(#special[aria-expanded="true"]) #focused-window { visibility: hidden; }
 #battery.low, #network.offline { color: var(--error); }
 
@@ -131,6 +171,14 @@ button.drop-target {
   box-shadow: 0 2px 6px #0006;
 }
 @media (prefers-reduced-motion: no-preference) {
+  /* Compress quickly, then spring back on release. Skip active drags. */
+  #workspaces:not(.reordering) button, #special-workspaces button, #special, #new-workspace {
+    transition: scale 210ms cubic-bezier(.2, 1.7, .35, 1);
+  }
+  #workspaces:not(.reordering) button:active, #special-workspaces button:active, #special:active, #new-workspace:active {
+    transition: scale 65ms ease-out;
+    scale: 0.91;
+  }
   #workspaces.reordering button:not(.dragging) { transition: transform 120ms ease-out; }
 }
 
@@ -153,10 +201,36 @@ button.drop-target {
   line-height: 16px;
   border-radius: 3px;
 }
-.app-icons > span { background: color-mix(in srgb, currentColor 15%, transparent); }
+.app-icon > span { background: color-mix(in srgb, currentColor 15%, transparent); }
 .app-icons img { filter: drop-shadow(0 1px 1px #0005); }
 @media (max-width: 1200px) {
   #workspaces button { padding-inline: 4px; gap: 3px; }
   .app-icons { gap: 2px; }
   .app-icons > :not(small) { width: 14px; height: 14px; line-height: 14px; }
+}
+
+.app-icon { position: relative; }
+.app-icon > * { display: block; width: 100%; height: 100%; border-radius: inherit; }
+.app-icon[data-badge] { margin-right: 5px; }
+.app-icon[data-badge]::after {
+  content: attr(data-badge);
+  position: absolute;
+  top: -5px;
+  right: -7px;
+  min-width: 12px;
+  padding-inline: 2px;
+  box-sizing: border-box;
+  border-radius: 8px;
+  background: var(--error);
+  color: var(--background);
+  box-shadow: 0 0 0 1px var(--background);
+  font: bold 10px/12px "Segoe UI", sans-serif;
+  text-align: center;
+}
+.app-icon[data-badge="•"]::after {
+  content: "";
+  top: -2px;
+  right: -3px;
+  min-width: 7px;
+  height: 7px;
 }

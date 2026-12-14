@@ -11,9 +11,10 @@
       <div class="left">
         <nav id="workspaces" aria-label="Numbered workspaces"></nav>
         <button id="new-workspace" aria-label="New workspace" title="New workspace (Alt+C)">+</button>
-        <nav id="empty-workspaces" aria-label="Unused workspaces" hidden></nav>
-        <button id="special" aria-label="Special workspaces" aria-expanded="false" aria-controls="special-workspaces">✦</button>
-        <nav id="special-workspaces" aria-label="Special workspaces" hidden></nav>
+        <div id="special-group">
+          <button id="special" aria-label="Special workspaces" aria-expanded="false" aria-controls="special-workspaces" title="Special workspaces"><span class="spark" aria-hidden="true">✦</span></button>
+          <nav id="special-workspaces" aria-label="Special workspaces" hidden></nav>
+        </div>
       </div>
       <div id="focused-window"></div>
       <div class="right">

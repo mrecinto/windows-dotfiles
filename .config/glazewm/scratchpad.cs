@@ -25,9 +25,7 @@ internal static partial class CycleWindows
     private const int RecentWorkspaceMessage = 0x8052;
     private const int SwitchSpecialWorkspaceMessage = 0x8051;
     private const int CloseSpecialWorkspaceMessage = 0x8053;
-    private const int GamingClickMessage = 0x8054;
     private const int NewWorkspaceMessage = 0x8056;
-    private const int GamingRefocusMessage = 0x8055;
 
     [DllImport("user32.dll")]
     private static extern bool SetProcessDpiAwarenessContext(IntPtr context);
@@ -268,12 +266,6 @@ internal static partial class CycleWindows
             new IntPtr(name[0]), IntPtr.Zero);
     }
 
-    private static bool RequestGamingRefocus()
-    {
-        var host = FindWindow(null, HotkeysWindowTitle);
-        return host != IntPtr.Zero && PostMessage(host, GamingRefocusMessage, IntPtr.Zero, IntPtr.Zero);
-    }
-
     private sealed class ScratchpadHotkeys : Form
     {
         // Keep these letters available for the matching Alt bindings in config.yaml.
@@ -283,9 +275,7 @@ internal static partial class CycleWindows
             new Dictionary<long, EventWaitHandle>();
         private readonly object recentWorkspaceLock = new object();
         private readonly InputHook recentWorkspaceHook;
-        private readonly InputHook gamingClickHook;
         private readonly IntPtr hook;
-        private readonly IntPtr mouseHook;
         private volatile bool workspaceInputEnabled;
         private bool capturedTab;
 
@@ -309,10 +299,6 @@ internal static partial class CycleWindows
             recentWorkspaceHook = OnKeyboardInput;
             hook = SetWindowsHookEx(13, recentWorkspaceHook, GetModuleHandle(null), 0);
             if (hook == IntPtr.Zero)
-                LogScratchpadError(new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()));
-            gamingClickHook = OnMouseInput;
-            mouseHook = SetWindowsHookEx(14, gamingClickHook, GetModuleHandle(null), 0);
-            if (mouseHook == IntPtr.Zero)
                 LogScratchpadError(new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()));
         }
 
@@ -338,19 +324,6 @@ internal static partial class CycleWindows
                 }
             }
             return CallNextHookEx(IntPtr.Zero, code, message, key);
-        }
-
-        private IntPtr OnMouseInput(int code, IntPtr message, IntPtr input)
-        {
-            const int leftButtonDown = 0x0201;
-            if (code >= 0 && workspaceInputEnabled && message.ToInt32() == leftButtonDown)
-            {
-                var position = new Point { X = Marshal.ReadInt32(input), Y = Marshal.ReadInt32(input, 4) };
-                var window = GetAncestor(WindowFromPoint(position), 2); // GA_ROOT
-                if (window != IntPtr.Zero)
-                    PostMessage(Handle, GamingClickMessage, window, IntPtr.Zero);
-            }
-            return CallNextHookEx(IntPtr.Zero, code, message, input);
         }
 
         public async Task WatchHoverFocus(CancellationToken token)
@@ -483,7 +456,6 @@ internal static partial class CycleWindows
                     {
                         var endpoint = new Uri("ws://127.0.0.1:6123");
                         bool paused;
-                        bool gamingFocused;
                         using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
                         {
                             timeout.CancelAfter(TimeSpan.FromSeconds(3));
@@ -496,7 +468,6 @@ internal static partial class CycleWindows
                             var monitors = ScratchpadMonitors(queries, timeout.Token);
                             UpdateSpecialWorkspaceBars(monitors);
                             if (!paused) CompactWorkspaces(queries, timeout.Token, monitors);
-                            gamingFocused = !paused && FocusedGamingMonitor(monitors) != null;
                         }
 
                         while (!token.IsCancellationRequested)
@@ -514,7 +485,6 @@ internal static partial class CycleWindows
                                     workspaceInputEnabled = !paused;
                                     var monitors = ScratchpadMonitors(queries, timeout.Token);
                                     if (!paused) CompactWorkspaces(queries, timeout.Token, monitors);
-                                    gamingFocused = !paused && FocusedGamingMonitor(monitors) != null;
                                 }
                                 else
                                 {
@@ -522,13 +492,6 @@ internal static partial class CycleWindows
                                     UpdateSpecialWorkspaceBars(monitors);
                                     if (!paused && !Equals(data["eventType"], "focus_changed"))
                                         CompactWorkspaces(queries, timeout.Token, monitors);
-                                    if (!paused && Equals(data["eventType"], "focus_changed"))
-                                    {
-                                        var gamingMonitor = FocusedGamingMonitor(monitors);
-                                        if (!gamingFocused && gamingMonitor != null)
-                                            FocusGameOnMonitor(gamingMonitor, queries, timeout.Token);
-                                        gamingFocused = gamingMonitor != null;
-                                    }
                                 }
                             }
                         }
@@ -587,30 +550,12 @@ internal static partial class CycleWindows
                 });
                 return;
             }
-            if (message.Msg == GamingClickMessage)
-            {
-                var window = message.WParam;
-                ThreadPool.QueueUserWorkItem(state =>
-                {
-                    if (workspaceInputEnabled) FocusGamingWorkspaceOnClick(window);
-                });
-                return;
-            }
-            if (message.Msg == GamingRefocusMessage)
-            {
-                ThreadPool.QueueUserWorkItem(state =>
-                {
-                    if (workspaceInputEnabled) RefocusGamingWorkspace();
-                });
-                return;
-            }
             base.WndProc(ref message);
         }
 
         protected override void OnHandleDestroyed(EventArgs e)
         {
             if (hook != IntPtr.Zero) UnhookWindowsHookEx(hook);
-            if (mouseHook != IntPtr.Zero) UnhookWindowsHookEx(mouseHook);
             foreach (var id in registered) UnregisterHotKey(Handle, id);
             registered.Clear();
             base.OnHandleDestroyed(e);
@@ -684,10 +629,10 @@ internal static partial class CycleWindows
         var name = (string)active["name"];
         if (!Equals(monitor["hasFocus"], true))
             Request(socket, token, "command focus --workspace " + name);
-        if (IsLocal(name) && !ScratchpadChildren(active).Any()) return;
+        if (IsAutomaticWorkspace(name) && !ScratchpadChildren(active).Any()) return;
 
         // Match quick drops on + without renumbering existing workspaces.
-        var free = Enumerable.Range(1, 10).Select(n => prefix + n)
+        var free = AutomaticSlots.Select(n => prefix + n)
             .FirstOrDefault(n => !monitors.Any(m => WorkspaceOnMonitor(m, n) != null));
         if (free != null) Request(socket, token, "command focus --workspace " + free);
     }
@@ -765,7 +710,7 @@ internal static partial class CycleWindows
 
                     var bounds = new Rectangle(Convert.ToInt32(monitor["x"]), Convert.ToInt32(monitor["y"]),
                         Convert.ToInt32(monitor["width"]), Convert.ToInt32(monitor["height"]));
-                    var game = FindLiveGamingUnderlay(socket, token, monitors, monitor);
+                    var game = FindLiveUnderlay(monitors, monitor);
                     var liveBackdrop = game != IntPtr.Zero;
                     var frames = liveBackdrop ? VisibleWorkspaceFrames(displayed, game, bounds) : new Rectangle[0];
                     var display = new IntPtr(Convert.ToInt64(monitor["handle"]));

@@ -40,11 +40,11 @@
           },
           {
             "program": "C:\\Program Files\\glzr.io\\GlazeWM\\cli\\glazewm.exe",
-            "argsRegex": "^command --id [0-9a-fA-F-]{36} move --workspace [LR](?:[1-9]|10)$"
+            "argsRegex": "^command --id [0-9a-fA-F-]{36} (?:move --workspace (?:[LR](?:[0-9]|10)|[WASDIO])|set-floating --centered|set-tiling)$"
           },
           {
             "program": "C:\\Users\\Matthew\\Personal\\dotfiles\\.config\\glazewm\\cycle-windows.exe",
-            "argsRegex": "^(?:--transfer|--reorder (?:[1-9]|10) (?:[1-9]|10)) [0-9a-fA-F-]{36}$"
+            "argsRegex": "^(?:--transfer|--reorder (?:[0-9]|10) (?:[0-9]|10)) [0-9a-fA-F-]{36}$"
           }
         ]
       },

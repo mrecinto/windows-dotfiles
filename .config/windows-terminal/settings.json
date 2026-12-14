@@ -203,6 +203,7 @@
             {
                 "commandline": "C:\\Windows\\System32\\wsl.exe -d Ubuntu",
                 "startingDirectory": "//wsl.localhost/Ubuntu/home/matthew",
+                "bellStyle": "all",
                 "guid": "{c6888b3c-8887-5e38-94cb-44b0ef963620}",
                 "hidden": false,
                 "name": "Ubuntu",

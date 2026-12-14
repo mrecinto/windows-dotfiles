@@ -1,8 +1,8 @@
 import * as zebar from 'https://esm.sh/zebar@3.3.1?bundle';
 
 const get = id => document.getElementById(id);
-const numbered = Array.from({ length: 10 }, (_, index) => String(index + 1));
-const dynamicNumbers = new Set(['G', ...numbered]);
+const automaticSlots = Array.from({ length: 10 }, (_, index) => String(index + 1));
+const numbered = ['0', ...automaticSlots];
 const special = ['W', 'A', 'S', 'D', 'I', 'O'];
 const specialToggle = get('special');
 const specialMenu = get('special-workspaces');
@@ -11,13 +11,48 @@ const providers = zebar.createProviderGroup({
   battery: { type: 'battery' },
   network: { type: 'network' },
   audio: { type: 'audio' },
+  systray: { type: 'systray' },
 });
 
-function showSpecial(show) {
-  specialMenu.hidden = !show;
+const specialGroup = get('special-group');
+let specialTimer;
+let specialPinned = false;
+let specialDisplayed = null;
+
+// A displayed special workspace overrides the menu without changing the pin.
+function showSpecial(preview = false) {
+  window.clearTimeout(specialTimer);
+  const show = Boolean(specialDisplayed) || specialPinned || preview;
   specialToggle.setAttribute('aria-expanded', String(show));
-  if (show) render();
+  specialMenu.inert = !show;
+  const changed = specialMenu.hidden === show;
+  specialMenu.hidden = !show;
+  if (changed) queueMicrotask(render);
 }
+
+function setSpecialDisplayed(displayed) {
+  if (specialDisplayed === displayed) return;
+  specialDisplayed = displayed;
+  specialToggle.title = displayed ? `Exit workspace ${displayed}` : 'Special workspaces';
+  specialToggle.setAttribute('aria-label', specialToggle.title);
+  showSpecial();
+}
+
+specialGroup.addEventListener('pointerenter', event => {
+  window.clearTimeout(specialTimer);
+  if (event.pointerType !== 'mouse' || event.buttons || !specialMenu.hidden) return;
+  specialTimer = window.setTimeout(() => showSpecial(true), 140);
+});
+specialGroup.addEventListener('pointerleave', () => {
+  window.clearTimeout(specialTimer);
+  if (!specialDisplayed && !specialPinned && !specialMenu.hidden)
+    specialTimer = window.setTimeout(() => showSpecial(false), 180);
+});
+specialToggle.addEventListener('click', () => {
+  if (specialDisplayed) return activateWorkspace(specialDisplayed);
+  specialPinned = !specialPinned;
+  showSpecial();
+});
 
 // Match the hardware IDs used by the GlazeWM helpers.
 function side() {
@@ -30,15 +65,6 @@ function workspaceName(label) {
 }
 
 const plus = get('new-workspace');
-const emptyMenu = get('empty-workspaces');
-// Keep the + stationary while the extra drop targets open to its right.
-const emptyTargets = new Map(numbered.map(name => {
-  const button = document.createElement('button');
-  button.textContent = name;
-  button.tabIndex = -1;
-  emptyMenu.append(button);
-  return [name, button];
-}));
 
 plus.addEventListener('click', () => {
   providers.outputMap.glazewm?.runCommand(
@@ -46,40 +72,67 @@ plus.addEventListener('click', () => {
   );
 });
 
-specialToggle.addEventListener('click', () => showSpecial(specialMenu.hidden));
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && !specialMenu.hidden) {
+  if (!specialDisplayed && event.key === 'Escape' && (!specialMenu.hidden || specialGroup.matches(':hover'))) {
+    specialPinned = false;
     showSpecial(false);
     specialToggle.focus();
   }
 });
 document.addEventListener('click', event => {
-  if (!specialToggle.contains(event.target) && !specialMenu.contains(event.target)) showSpecial(false);
+  if (!specialGroup.contains(event.target)) showSpecial(false);
 });
+
+async function activateWorkspace(name) {
+  const wm = providers.outputMap.glazewm;
+  if (!wm) return;
+  const focus = `focus --workspace ${workspaceName(name)}`;
+  if (!special.includes(name)) return wm.runCommand(focus);
+
+  // Repeating the active letter returns to its origin on the focused monitor.
+  if (name === specialDisplayed && wm.currentMonitor?.id !== wm.focusedMonitor?.id)
+    await wm.runCommand(focus);
+  return wm.runCommand(
+    `shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --special ${name}`,
+  );
+}
 
 function makeButton(name, parent, label = name) {
   const button = document.createElement('button');
-  button.hidden = dynamicNumbers.has(name);
+  button.hidden = numbered.includes(name);
   button.textContent = label;
   button.setAttribute('aria-label', `Workspace ${name}`);
-  button.addEventListener('click', () => {
-    let command = `focus --workspace ${workspaceName(name)}`;
-    if (name === 'G' || special.includes(name)) {
-      const action = name === 'G' ? '--bring' : '--special';
-      command = `shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe ${action} ${name}`;
-    }
-    providers.outputMap.glazewm?.runCommand(command);
-    showSpecial(false);
-  });
+  button.addEventListener('click', () => activateWorkspace(name));
   parent.append(button);
   return button;
 }
 
 const buttons = new Map([
-  ['G', makeButton('G', get('workspaces'), '0')],
   ...numbered.map(name => [name, makeButton(name, get('workspaces'))]),
   ...special.map(name => [name, makeButton(name, specialMenu)]),
 ]);
+
+// Bind the middle press to a workspace ID, since numbers can change on release.
+function enableMiddleClose(button) {
+  let pressedId;
+  button.addEventListener('mousedown', event => {
+    if (event.button !== 1) return;
+    event.preventDefault();
+    pressedId = button.dataset.workspaceId;
+  });
+  button.addEventListener('auxclick', event => {
+    if (event.button !== 1) return;
+    event.preventDefault();
+    const id = pressedId;
+    pressedId = undefined;
+    if (!id || id !== button.dataset.workspaceId) return;
+    providers.outputMap.glazewm?.runCommand(
+      `shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --close-workspace ${id}`,
+    );
+  });
+}
+for (const button of buttons.values()) enableMiddleClose(button);
+enableMiddleClose(specialToggle);
 
 // Capture on the original button so ordinary clicks retain their usual target.
 const strip = get('workspaces');
@@ -95,7 +148,7 @@ strip.addEventListener('pointerdown', event => {
   if (event.button !== 0 || !event.isPrimary || reorder) return;
   suppressClick = false;
   if (savingOrder) return;
-  const names = numbered.filter(name => !buttons.get(name).hidden);
+  const names = automaticSlots.filter(name => !buttons.get(name).hidden);
   const tabs = names.map(name => buttons.get(name));
   const from = tabs.indexOf(event.target);
   if (from < 0) return;
@@ -204,23 +257,44 @@ function requestAttention(handle) {
   }
 }
 
-function attentionWorkspaces(state) {
-  const names = new Set();
-  const active = new Set();
-  function visit(container, name) {
-    if (pendingAttention.has(container.id) && !container.hasFocus &&
-        container.id !== state.focusedContainer?.id) {
-      active.add(container.id);
-      names.add(name);
-    }
-    for (const child of container.children ?? []) visit(child, name);
+// A flash is a request for attention, not a message count. Only show
+// numbers reported by the app, never a running total of repeated flashes.
+function reportedBadge(text) {
+  if (!text) return '';
+  const count = text.match(/^(?:\(|\[)([1-9]\d*\+?)[\])]\s/) ??
+    text.match(/\b([1-9]\d*\+?)\s+(?:unread|mentions?|notifications?|new messages?)\b/i) ??
+    text.match(/\b(?:unread(?: messages?)?|mentions?|notifications?)\s*:\s*([1-9]\d*\+?)/i) ??
+    text.match(/^(?:Slack|Discord(?: PTB| Canary)?)\s+\(([1-9]\d*\+?)\)$/i);
+  if (count) return parseInt(count[1], 10) > 99 ? '99+' : count[1];
+  return /^(?:[•●]\s|\(•\)|\*\s)|\bunread (?:messages?|mentions?)\b/i.test(text) &&
+    !/\b(?:no|0) unread\b/i.test(text) ? '•' : '';
+}
+
+function trayBadges(icons) {
+  const badges = new Map();
+  for (const { tooltip } of icons ?? []) {
+    const label = tooltip?.match(/\b(Slack|Discord(?: PTB| Canary)?)\b/i)?.[1];
+    const badge = reportedBadge(tooltip);
+    if (label && badge) badges.set(label.toLowerCase().replaceAll(' ', ''), badge);
   }
-  if (pendingAttention.size) {
-    for (const workspace of state.allWorkspaces) visit(workspace, workspace.name);
-    // Drop focused and closed windows, even if another app is still flashing.
-    for (const id of pendingAttention) if (!active.has(id)) pendingAttention.delete(id);
+  return badges;
+}
+
+function workspaceBadges(windows, focusedId, tray, liveIds) {
+  const badges = new Map();
+  for (const app of windows) {
+    if (!app.processName) continue;
+    liveIds.add(app.id);
+    const focused = app.hasFocus || app.id === focusedId;
+    if (focused) pendingAttention.delete(app.id);
+    const process = app.processName.toLowerCase().replace(/\.exe$/, '');
+    const chat = /^(?:slack|discord(?:ptb|canary)?)$/.test(process);
+    let badge = chat ? reportedBadge(app.title) || tray.get(process) : '';
+    if (!badge && pendingAttention.has(app.id)) badge = '•';
+    if (badge && (badge !== '•' || !badges.has(app.processName)))
+      badges.set(app.processName, badge);
   }
-  return names;
+  return badges;
 }
 
 function workspaceApps(container) {
@@ -252,14 +326,15 @@ async function loadIcons(handles) {
   }
 }
 
-function updateIcons(button, apps, liveHandles) {
-  const shown = [...apps];
+function updateIcons(button, apps, liveHandles, badges) {
+  // Keep alerts visible when the strip runs out of room.
+  const shown = [...apps].sort(([a], [b]) => Number(badges.has(b)) - Number(badges.has(a)));
   for (const [, handle] of shown) liveHandles.add(handle);
 
   // Provider updates include audio and network changes. Keep existing images
   // mounted unless the app list or a pending icon actually changed.
   const key = JSON.stringify([apps.size, ...shown.map(([app, handle]) =>
-    [app, handle, Boolean(iconCache.get(handle))])]);
+    [app, handle, Boolean(iconCache.get(handle)), badges.get(app)])]);
   if (button.dataset.icons === key) return;
   button.dataset.icons = key;
   button.querySelector('.app-icons')?.remove();
@@ -277,7 +352,12 @@ function updateIcons(button, apps, liveHandles) {
     } else {
       item.textContent = app[0].toUpperCase();
     }
-    group.append(item);
+    const wrapper = document.createElement('span');
+    wrapper.className = 'app-icon';
+    const badge = badges.get(app);
+    if (badge) wrapper.dataset.badge = badge;
+    wrapper.append(item);
+    group.append(wrapper);
   }
   const overflow = document.createElement('small');
   overflow.hidden = true;
@@ -335,45 +415,55 @@ function status(id, label, text, warn = false) {
 function render() {
   const { glazewm, battery, network, audio } = providers.outputMap;
   if (glazewm) {
-    const attention = attentionWorkspaces(glazewm);
-    specialToggle.classList.toggle('attention', special.some(name => attention.has(name)));
+    const tray = trayBadges(providers.outputMap.systray?.icons);
+    const liveIds = new Set();
+    const specialAlerts = new Map();
+    const specialBadges = new Map();
     const workspaces = new Map(glazewm.allWorkspaces.map(workspace => [workspace.name, workspace]));
     const liveHandles = new Set();
     const activeSpecial = special.find(name => {
       const workspace = workspaces.get(name);
       return workspace?.isDisplayed && workspace.parentId === glazewm.currentMonitor?.id;
     });
-    let activeApps = new Map();
+    setSpecialDisplayed(activeSpecial ?? null);
     for (const [name, button] of buttons) {
       const key = workspaceName(name);
       const workspace = workspaces.get(key);
+      button.dataset.workspaceId = workspace?.id ?? '';
       const windows = workspace ? workspaceApps(workspace) : [];
       const apps = new Map();
       for (const app of windows) {
         if (app.processName && !apps.has(app.processName)) apps.set(app.processName, String(app.handle ?? ''));
       }
-      const hidden = (name === 'G' && side() !== 'L') || dynamicNumbers.has(name) && !windows.length &&
+      const hidden = numbered.includes(name) && !windows.length &&
         !workspace?.isDisplayed && !workspace?.hasFocus && glazewm.focusedWorkspace?.name !== key;
       // A changed strip invalidates the button positions captured at drag start.
       if (button.hidden !== hidden && reorder) void finishOrder(false);
       if (button.hidden !== hidden) button.hidden = hidden;
-      const empty = emptyTargets.get(name);
-      if (empty && empty.hidden === hidden) empty.hidden = !hidden;
-      button.classList.toggle('attention', attention.has(key));
+      const badges = workspaceBadges(windows, glazewm.focusedContainer?.id, tray, liveIds);
+      button.classList.toggle('attention', badges.size > 0);
       button.classList.toggle('focused', Boolean(workspace?.hasFocus));
       button.classList.toggle('displayed', Boolean(workspace?.isDisplayed));
       button.classList.toggle('occupied', windows.length > 0);
       button.setAttribute('aria-pressed', String(Boolean(workspace?.hasFocus)));
-      button.title = [...apps.keys()].join(', ') || 'Empty';
+      button.title = [...apps.keys()].map(app => {
+        const badge = badges.get(app);
+        return badge ? app + (badge === '•' ? ' (needs attention)' : ' (' + badge + ')') : app;
+      }).join(', ') || 'Empty';
       // Keep special icons cached between menu openings.
-      if (!hidden) updateIcons(button, apps, liveHandles);
-      if (name === activeSpecial) activeApps = apps;
+      if (!hidden) updateIcons(button, apps, liveHandles, badges);
+      if (specialMenu.hidden && special.includes(name)) {
+        for (const [app, badge] of badges) {
+          specialAlerts.set(app, apps.get(app));
+          specialBadges.set(app, badge);
+        }
+      }
     }
-    const label = activeSpecial || '✦';
-    if (specialToggle.firstChild.nodeValue !== label) specialToggle.firstChild.nodeValue = label;
-    specialToggle.classList.toggle('focused', Boolean(activeSpecial));
-    specialToggle.title = activeSpecial ? buttons.get(activeSpecial).title : 'Special workspaces';
-    updateIcons(specialToggle, activeApps, liveHandles);
+    specialToggle.dataset.workspaceId = workspaces.get(activeSpecial)?.id ?? '';
+    for (const id of pendingAttention) if (!liveIds.has(id)) pendingAttention.delete(id);
+    // Expanded tabs display their own notifications.
+    specialToggle.classList.toggle('attention', specialAlerts.size > 0);
+    updateIcons(specialToggle, specialAlerts, liveHandles, specialBadges);
 
     for (const handle of iconCache.keys()) {
       if (!liveHandles.has(handle)) iconCache.delete(handle);
@@ -538,33 +628,157 @@ async function watchAutoHide() {
     highlight?.classList.add('drop-target');
   }
 
-  let hoverTimer;
+  let dragPreview = false;
   let dragHandle;
+  let following;
+  let hoverName;
+  let hoverSince;
+  // The native drag listener reports while stationary. Switching on a live
+  // sample avoids a delayed focus change after release or cancellation.
+  function hoverWorkspace(name, moving) {
+    if (name !== hoverName) {
+      hoverName = name;
+      hoverSince = performance.now();
+    } else if (name && performance.now() - hoverSince >= 1000) {
+      hoverSince = Infinity;
+      // Carry a whole window with us. OLE content stays in the source app.
+      if (moving) void moveWindow(moving, name, true);
+      else void activateWorkspace(name).catch(error => console.warn('Workspace hover:', error));
+    }
+  }
+
   function resetDrop() {
-    window.clearTimeout(hoverTimer);
-    hoverTimer = undefined;
+    hoverWorkspace(undefined);
+    if (dragPreview) showSpecial(false);
+    dragPreview = false;
     dragHandle = undefined;
-    emptyMenu.hidden = true;
     mark(null);
+  }
+
+  const windowCommand = (id, ...args) => zebar.shellExec(
+      'C:\\Program Files\\glzr.io\\GlazeWM\\cli\\glazewm.exe',
+      ['command', '--id', id, ...args]);
+
+  // GlazeWM can restore the floating placement at the end of a drag.
+  // Use the native release signal even if the cursor has left the bar.
+  const pendingTiles = new Map();
+  async function restoreTiling(handle) {
+    const pending = pendingTiles.get(handle);
+    if (!pending) return;
+    window.clearTimeout(pending.timer);
+    pendingTiles.delete(handle);
+    await new Promise(resolve => window.setTimeout(resolve, 150));
+    const spaces = providers.outputMap.glazewm?.allWorkspaces ?? [];
+    const space = spaces.find(w => findWindow(w, handle)?.id === pending.id);
+    if (!space || !/^[LR](?:[0-9]|10)$/.test(space.name)) return;
+    const result = await windowCommand(pending.id, 'set-tiling');
+    if (result.code) throw new Error(result.stderr || 'Restore tiling failed');
+  }
+
+  async function moveWindow(dragged, name, follow = false) {
+    // Match --stash while targeting the dragged window even if focus changed.
+    const command = (...args) => windowCommand(dragged.id, ...args);
+    const leavingSpecial = numbered.includes(name) &&
+      providers.outputMap.glazewm?.allWorkspaces.some(w =>
+        special.includes(w.name) && findWindow(w, Number(dragged.handle)));
+    const transfer = { handle: Number(dragged.handle), interrupted: false };
+    if (follow) following = transfer;
+    if (leavingSpecial && follow) {
+      const timer = window.setTimeout(() => pendingTiles.delete(transfer.handle), 60000);
+      pendingTiles.set(transfer.handle, { id: dragged.id, timer });
+    }
+    try {
+      const result = await command('move', '--workspace', workspaceName(name));
+      if (result.code) throw new Error(result.stderr || 'Move failed');
+      if (follow) {
+        // A native move ending during the switch can retile the window back
+        // on the source. Let GlazeWM finish before reapplying the move.
+        await new Promise(resolve => window.setTimeout(resolve, 120));
+        if (transfer.interrupted) {
+          const retry = await command('move', '--workspace', workspaceName(name));
+          if (retry.code) throw new Error(retry.stderr || 'Move failed');
+        }
+      }
+      if (special.includes(name)) {
+        await command('set-floating', '--centered');
+        if (follow && specialDisplayed !== name) await activateWorkspace(name);
+      } else if (leavingSpecial && (!follow || transfer.interrupted)) {
+        await command('set-tiling');
+      }
+      if (follow && numbered.includes(name)) {
+        // Names can compact when the last window leaves the source.
+        await providers.outputMap.glazewm?.runCommand(`focus --container-id ${dragged.id}`);
+      }
+    } catch (error) {
+      console.warn('Workspace drop:', error);
+    } finally {
+      if (following === transfer) following = undefined;
+    }
+  }
+
+  // Some apps detach content into a new window on release. Only consider
+  // new windows of the source app, never the original window.
+  let oleSession;
+  const managedWindows = () => (providers.outputMap.glazewm?.allWorkspaces ?? [])
+    .flatMap(workspaceApps);
+
+  async function moveDetachedWindow(session, name) {
+    const deadline = performance.now() + 1500;
+    while (session === oleSession && performance.now() < deadline) {
+      const windows = managedWindows().filter(w => w.processName === session.app);
+      const fresh = windows.filter(w => !session.handles.has(Number(w.handle)));
+      if (fresh.length > 1 || !windows.some(w => Number(w.handle) === session.source)) return;
+      if (fresh.length && fresh[0].hasFocus) {
+        moveWindow(fresh[0], name);
+        return;
+      }
+      await new Promise(resolve => window.setTimeout(resolve, 40));
+    }
   }
 
   watcher.onStdout(line => {
     const [event, handle, px, py] = line.trim().split(' ');
     if (event === 'flash') return requestAttention(Number(handle));
-    if (event !== 'drag' && event !== 'drop') {
+    if (event === 'released') {
+      void restoreTiling(Number(handle)).catch(error => console.warn('Workspace tiling:', error));
+      return;
+    }
+    if (event === 'interrupted') {
+      if (following?.handle === Number(handle)) following.interrupted = true;
+      return;
+    }
+    if (event === 'olestart') {
+      resetDrop();
+      const windows = managedWindows();
+      const source = Number(handle);
+      const app = windows.find(w => Number(w.handle) === source)?.processName;
+      oleSession = { source, app, handles: new Set(windows.map(w => Number(w.handle))) };
+      return;
+    }
+    const content = event === 'oledrag' || event === 'oledrop';
+    if (content && oleSession?.source !== Number(handle)) return;
+    if (event === 'drag') oleSession = null;
+    const preview = event === 'drag' || event === 'oledrag';
+    if (!preview && event !== 'drop' && event !== 'oledrop') {
       resetDrop();
       if (event !== 'leave') setState(event);
       return;
     }
     if (dragHandle !== handle) resetDrop();
     dragHandle = handle;
-    const target = !bar.inert && document.elementFromPoint(px / devicePixelRatio, py / devicePixelRatio);
-    // Only hidden slots are free. An empty workspace displayed on either
-    // screen is already in use. Resolve again at release in case it changed.
+    const target = bar.inert ? null : document.elementFromPoint(px / devicePixelRatio, py / devicePixelRatio);
+    // The native move loop can capture pointer events, so drive the same
+    // preview from the helper while crossing the toggle, gap and menu.
+    if (preview && specialGroup.contains(target)) {
+      if (!dragPreview || specialMenu.hidden) showSpecial(true);
+      dragPreview = true;
+    } else if (dragPreview) {
+      dragPreview = false;
+      showSpecial(false);
+    }
     const name = target === plus
-      ? numbered.find(id => buttons.get(id).hidden)
-      : numbered.find(id => buttons.get(id) === target ||
-          (emptyTargets.get(id) === target && buttons.get(id).hidden));
+      ? automaticSlots.find(id => buttons.get(id).hidden)
+      : [...buttons.keys()].find(id => buttons.get(id) === target);
     const workspaces = providers.outputMap.glazewm?.allWorkspaces ?? [];
     let source;
     let dragged;
@@ -575,26 +789,18 @@ async function watchAutoHide() {
       }
     }
     const valid = dragged && source.name !== workspaceName(name);
-    if (event === 'drag') {
-      mark(valid ? target : null);
-      if (valid && target === plus) {
-        if (emptyMenu.hidden && hoverTimer === undefined) {
-          hoverTimer = window.setTimeout(() => {
-            showSpecial(false);
-            emptyMenu.hidden = false;
-          }, 500);
-        }
-      } else {
-        window.clearTimeout(hoverTimer);
-        hoverTimer = undefined;
-      }
+    if (preview) {
+      // Allow hovering back to the source. Keep + exclusively for drops.
+      const canSwitch = name && (content || dragged) && target !== plus &&
+        !workspaces.some(w => w.name === workspaceName(name) && w.isDisplayed);
+      hoverWorkspace(canSwitch ? name : undefined, content ? null : dragged);
+      mark(valid || canSwitch ? target : null);
       return;
     }
     resetDrop();
     if (valid) {
-      void zebar.shellExec('C:\\Program Files\\glzr.io\\GlazeWM\\cli\\glazewm.exe',
-        ['command', '--id', dragged.id, 'move', '--workspace', workspaceName(name)])
-        .catch(error => console.warn('Workspace drop:', error));
+      if (!content) void moveWindow(dragged, name);
+      else if (oleSession.app) void moveDetachedWindow(oleSession, name);
     }
   });
   watcher.onExit(() => {

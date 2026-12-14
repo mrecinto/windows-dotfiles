@@ -124,7 +124,7 @@ window_behavior:
       shown_on_top: false
 
 workspaces:
-  # The MSI and BenQ each have their own ten numbered slots.
+  # Start each monitor at 1. Reserve 0 for manual use.
   - name: 'L1'
     bind_to_monitor: 0
   - name: 'L2'
@@ -144,6 +144,8 @@ workspaces:
   - name: 'L9'
     bind_to_monitor: 0
   - name: 'L10'
+    bind_to_monitor: 0
+  - name: 'L0'
     bind_to_monitor: 0
   - name: 'R1'
     bind_to_monitor: 1
@@ -165,11 +167,9 @@ workspaces:
     bind_to_monitor: 1
   - name: 'R10'
     bind_to_monitor: 1
+  - name: 'R0'
+    bind_to_monitor: 1
   - name: 'W'
-  - name: 'G'
-    # MSI MAG 272Q X50 is the left-hand display (GlazeWM index 0).
-    bind_to_monitor: 0
-    keep_alive: true
   - name: 'S'
   - name: 'D'
   - name: 'I'
@@ -296,9 +296,9 @@ keybindings:
     bindings: ['alt+shift+0']
   - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --stash W']
     bindings: ['alt+shift+w']
-  - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --bring G']
+  - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --bring 0']
     bindings: ['alt+oem_tilde']
-  - commands: ['move --workspace G']
+  - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --send 0']
     bindings: ['alt+shift+oem_tilde']
   - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --stash S']
     bindings: ['alt+shift+s']
@@ -332,8 +332,8 @@ keybindings:
     bindings: ['alt+control+0']
   - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe W']
     bindings: ['alt+control+w']
-  - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe G']
-    bindings: ['alt+control+a']
+  - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe 0']
+    bindings: ['alt+control+a', 'alt+control+oem_tilde']
   - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe S']
     bindings: ['alt+control+s']
   - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe D']

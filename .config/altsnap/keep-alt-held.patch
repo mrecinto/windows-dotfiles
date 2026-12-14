@@ -1,0 +1,29 @@
+diff --git a/MakefileX64 b/MakefileX64
+index 031bc26..eda1d1e 100644
+--- a/MakefileX64
++++ b/MakefileX64
+@@ -13,6 +13,8 @@ CFLAGS=-Os -fno-stack-check -fno-stack-protector -fno-ident -fomit-frame-pointer
+ 	-D__USE_MINGW_ANSI_STDIO=0 -Wp,-D_FORTIFY_SOURCE=2 -fshort-enums\
+     $(INCLUDE) $(WARNINGS) -fno-exceptions -fno-dwarf2-cfi-asm -fno-asynchronous-unwind-tables
+ 
++CFLAGS += -DUNICODE -D_UNICODE
++
+ default: AltSnap.exe hooks.dll
+ 
+ hooks.dll : hooks.c hooks.h hooksr.o unfuck.h nanolibc.h zones.c snap.c
+diff --git a/hooks.c b/hooks.c
+index d83ed08..14e5b76 100644
+--- a/hooks.c
++++ b/hooks.c
+@@ -1874,9 +1874,8 @@ static action_t GetActionMR(const int button)
+ #define IsHotclick(a) IsHotkeyy(a, conf.Hotclick)
+ static int pure IsKillkey(unsigned char a)
+ {
+-    return
+-        (0x41 <= a && a <= 0x5A) // A-Z vkeys
+-        || IsHotkeyy(a, conf.Killkey) ;
++    // Keep Alt armed across letter shortcuts. Mouse-down verifies the hotkey.
++    return IsHotkeyy(a, conf.Killkey);
+ }
+ static xpure int IsModKey(const UCHAR vkey)
+ {
