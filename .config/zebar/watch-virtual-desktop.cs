@@ -30,6 +30,9 @@ internal static class WatchVirtualDesktop
     }
 
     [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out Point cursor);
+
+    [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -273,8 +276,37 @@ internal static class WatchVirtualDesktop
         SetWindowRgn(window, IntPtr.Zero, true);
     }
 
-    private static void SetBarsVisible(bool desktopVisible, IntPtr fullscreenMonitor, bool animate)
+    private static bool ShouldReveal(IntPtr monitor, IntPtr bar)
     {
+        Point cursor;
+        var info = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
+        if (!GetCursorPos(out cursor) || MonitorFromPoint(cursor, 0) != monitor ||
+            !GetMonitorInfo(monitor, ref info)) return false;
+
+        // Enter at the physical edge, then allow interaction across the whole bar.
+        if (cursor.Y == info.Bounds.Top) return true;
+        Rect bounds;
+        return IsWindowVisible(bar) && GetWindowRect(bar, out bounds) &&
+            cursor.X >= bounds.Left && cursor.X < bounds.Right &&
+            cursor.Y >= bounds.Top && cursor.Y < bounds.Bottom;
+    }
+
+    private static void SetBarVisible(IntPtr window, bool visible, bool animate, bool fullscreen)
+    {
+        if (IsWindowVisible(window) == visible) return;
+        if (visible && fullscreen)
+        {
+            // Raise above other topmost windows without taking focus from the app.
+            const uint noSize = 1, noMove = 2, noActivate = 16;
+            SetWindowPos(window, new IntPtr(-1), 0, 0, 0, 0, noSize | noMove | noActivate);
+        }
+        if (animate) SlideBar(window, visible);
+        else ShowWindow(window, visible ? 4 : 0);
+    }
+
+    private static IntPtr SetBarsVisible(bool desktopVisible, IntPtr fullscreenMonitor, bool animate)
+    {
+        var fullscreenBar = IntPtr.Zero;
         var processes = Process.GetProcessesByName("zebar");
         try
         {
@@ -286,15 +318,14 @@ internal static class WatchVirtualDesktop
                 if (!processIds.Contains(processId)) return true;
                 bool fullscreenOnMonitor = fullscreenMonitor != IntPtr.Zero &&
                     MonitorFromWindow(window, 2) == fullscreenMonitor;
-                bool visible = desktopVisible && !fullscreenOnMonitor;
-                if (IsWindowVisible(window) == visible) return true;
-
                 var title = new StringBuilder(128);
                 GetWindowText(window, title, title.Capacity);
                 if (title.ToString() == BarTitle)
                 {
-                    if (animate) SlideBar(window, visible);
-                    else ShowWindow(window, visible ? 4 : 0);
+                    if (fullscreenOnMonitor) fullscreenBar = window;
+                    bool visible = desktopVisible && (!fullscreenOnMonitor ||
+                        ShouldReveal(fullscreenMonitor, window));
+                    SetBarVisible(window, visible, animate, fullscreenOnMonitor);
                 }
                 return true;
             }, IntPtr.Zero);
@@ -303,6 +334,7 @@ internal static class WatchVirtualDesktop
         {
             foreach (var process in processes) process.Dispose();
         }
+        return fullscreenBar;
     }
 
     private static int Main(string[] args)
@@ -323,6 +355,7 @@ internal static class WatchVirtualDesktop
             }) { IsBackground = true };
             reader.Start();
 
+            var fullscreenBar = IntPtr.Zero;
             bool? previousDesktop = null;
             var previousMonitor = IntPtr.Zero;
             var previousOverlayMonitor = IntPtr.Zero;
@@ -352,7 +385,7 @@ internal static class WatchVirtualDesktop
                         // Another widget may have completed the same transition while we waited.
                         overlayMonitor = SpecialOverlayMonitor();
                         fullscreenMonitor = FullscreenMonitor(GetForegroundWindow(), overlayMonitor);
-                        SetBarsVisible(desktopVisible, fullscreenMonitor,
+                        fullscreenBar = SetBarsVisible(desktopVisible, fullscreenMonitor,
                             previousDesktop == desktopVisible && fullscreenMonitor != previousMonitor &&
                             overlayMonitor == previousOverlayMonitor);
                     }
@@ -360,6 +393,21 @@ internal static class WatchVirtualDesktop
                     previousDesktop = desktopVisible;
                     previousMonitor = fullscreenMonitor;
                     previousOverlayMonitor = overlayMonitor;
+                }
+
+                else if (fullscreenBar != IntPtr.Zero && previousDesktop == true)
+                {
+                    // Each widget runs a watcher. Sample only settled window bounds,
+                    // never another watcher's partially completed slide.
+                    try { barLock.WaitOne(); }
+                    catch (AbandonedMutexException) { }
+                    try
+                    {
+                        if (fullscreenMonitor != IntPtr.Zero &&
+                            MonitorFromWindow(fullscreenBar, 0) == fullscreenMonitor)
+                            SetBarVisible(fullscreenBar, ShouldReveal(fullscreenMonitor, fullscreenBar), true, true);
+                    }
+                    finally { barLock.ReleaseMutex(); }
                 }
 
                 int signal = WaitHandle.WaitAny(handles, 70);
