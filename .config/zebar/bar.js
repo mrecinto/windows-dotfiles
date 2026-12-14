@@ -16,6 +16,7 @@ const providers = zebar.createProviderGroup({
 function showSpecial(show) {
   specialMenu.hidden = !show;
   specialToggle.setAttribute('aria-expanded', String(show));
+  if (show) render();
 }
 
 // Match the hardware IDs used by the GlazeWM helpers.
@@ -125,6 +126,7 @@ function previewOrder(event) {
   }
   drag.to = to;
   strip.classList.add('reordering');
+  const gap = slots.length > 1 ? slots[1].left - slots[0].right : 0;
   tabs.forEach((tab, index) => {
     tab.classList.toggle('dragging', index === from);
     let slot = index;
@@ -132,7 +134,7 @@ function previewOrder(event) {
     if (index < from && index >= to) slot++;
     const offset = index === from
       ? Math.max(first.left - slots[from].left, Math.min(dx, last.right - slots[from].right))
-      : slots[slot].left - slots[index].left;
+      : (slot - index) * (slots[from].width + gap);
     tab.style.transform = 'translateX(' + offset + 'px)';
   });
 }
@@ -222,9 +224,104 @@ function attentionWorkspaces(state) {
 }
 
 function workspaceApps(container) {
-  if (container.type === 'window') return [container.processName];
+  if (container.type === 'window') return [container];
   return (container.children ?? []).flatMap(workspaceApps);
 }
+
+const iconCache = new Map();
+
+// Fetch all uncached window icons in one short-lived call. The watcher
+// remains dedicated to drag, notification and auto-hide events.
+async function loadIcons(handles) {
+  const missing = [...handles].filter(handle => handle && !iconCache.has(handle));
+  if (!missing.length) return;
+  for (const handle of missing) iconCache.set(handle, null);
+  try {
+    const { stdout, stderr } = await zebar.shellExec(
+      'C:\\Users\\Matthew\\Personal\\dotfiles\\.config\\zebar\\hide-bar.exe',
+      ['--icons', ...missing.map(String)],
+    );
+    if (stderr) console.warn('Workspace icons:', stderr);
+    for (const line of stdout.split(/\r?\n/)) {
+      const [handle, png] = line.trim().split(' ');
+      if (png && iconCache.has(handle)) iconCache.set(handle, png);
+    }
+    render();
+  } catch (error) {
+    console.warn('Workspace icons:', error);
+  }
+}
+
+function updateIcons(button, apps, liveHandles) {
+  const shown = [...apps];
+  for (const [, handle] of shown) liveHandles.add(handle);
+
+  // Provider updates include audio and network changes. Keep existing images
+  // mounted unless the app list or a pending icon actually changed.
+  const key = JSON.stringify([apps.size, ...shown.map(([app, handle]) =>
+    [app, handle, Boolean(iconCache.get(handle))])]);
+  if (button.dataset.icons === key) return;
+  button.dataset.icons = key;
+  button.querySelector('.app-icons')?.remove();
+  if (!shown.length) return;
+  const group = document.createElement('span');
+  group.className = 'app-icons';
+  group.setAttribute('aria-hidden', 'true');
+  for (const [app, handle] of shown) {
+    const png = iconCache.get(handle);
+    const item = document.createElement(png ? 'img' : 'span');
+    if (png) {
+      item.src = 'data:image/png;base64,' + png;
+      item.alt = '';
+      item.draggable = false;
+    } else {
+      item.textContent = app[0].toUpperCase();
+    }
+    group.append(item);
+  }
+  const overflow = document.createElement('small');
+  overflow.hidden = true;
+  group.append(overflow);
+  button.append(group);
+}
+
+// Let the title shrink first. Only collapse icons when the two sides
+// together would exceed the bar width, starting with the busiest tabs.
+const barRoot = document.querySelector('.bar');
+const leftPanel = barRoot.querySelector('.left');
+const rightPanel = barRoot.querySelector('.right');
+function fitIcons() {
+  const groups = [...leftPanel.querySelectorAll('button:not([hidden]) .app-icons')]
+    .filter(group => !group.closest('nav[hidden]'));
+  if (!groups.length) return;
+  for (const group of groups) {
+    group.hidden = false;
+    for (const item of group.children) item.hidden = item === group.lastElementChild;
+  }
+  if (barRoot.scrollWidth <= barRoot.clientWidth) return;
+  const counts = groups.map(group => group.childElementCount - 1);
+  for (let limit = Math.max(...counts) - 1; limit >= 0; limit--) {
+    groups.forEach((group, index) => {
+      if (counts[index] <= limit) return;
+      if (!limit) {
+        group.hidden = true;
+        return;
+      }
+      group.children[limit].hidden = true;
+      group.lastElementChild.textContent = '+' + (counts[index] - limit);
+      group.lastElementChild.hidden = false;
+    });
+    if (barRoot.scrollWidth <= barRoot.clientWidth) break;
+  }
+}
+
+const iconLayout = new MutationObserver(records => {
+  if (records.some(record => record.target.matches('button, nav'))) fitIcons();
+});
+iconLayout.observe(leftPanel, { subtree: true, childList: true, attributeFilter: ['hidden'] });
+const barResize = new ResizeObserver(fitIcons);
+barResize.observe(barRoot);
+barResize.observe(rightPanel);
 
 function status(id, label, text, warn = false) {
   const element = get(id);
@@ -241,30 +338,47 @@ function render() {
     const attention = attentionWorkspaces(glazewm);
     specialToggle.classList.toggle('attention', special.some(name => attention.has(name)));
     const workspaces = new Map(glazewm.allWorkspaces.map(workspace => [workspace.name, workspace]));
+    const liveHandles = new Set();
+    const activeSpecial = special.find(name => {
+      const workspace = workspaces.get(name);
+      return workspace?.isDisplayed && workspace.parentId === glazewm.currentMonitor?.id;
+    });
+    let activeApps = new Map();
     for (const [name, button] of buttons) {
       const key = workspaceName(name);
       const workspace = workspaces.get(key);
       const windows = workspace ? workspaceApps(workspace) : [];
-      const apps = [...new Set(windows.filter(Boolean))];
+      const apps = new Map();
+      for (const app of windows) {
+        if (app.processName && !apps.has(app.processName)) apps.set(app.processName, String(app.handle ?? ''));
+      }
       const hidden = (name === 'G' && side() !== 'L') || dynamicNumbers.has(name) && !windows.length &&
         !workspace?.isDisplayed && !workspace?.hasFocus && glazewm.focusedWorkspace?.name !== key;
       // A changed strip invalidates the button positions captured at drag start.
       if (button.hidden !== hidden && reorder) void finishOrder(false);
-      button.hidden = hidden;
-      if (emptyTargets.has(name)) emptyTargets.get(name).hidden = !hidden;
+      if (button.hidden !== hidden) button.hidden = hidden;
+      const empty = emptyTargets.get(name);
+      if (empty && empty.hidden === hidden) empty.hidden = !hidden;
       button.classList.toggle('attention', attention.has(key));
       button.classList.toggle('focused', Boolean(workspace?.hasFocus));
       button.classList.toggle('displayed', Boolean(workspace?.isDisplayed));
       button.classList.toggle('occupied', windows.length > 0);
       button.setAttribute('aria-pressed', String(Boolean(workspace?.hasFocus)));
-      button.title = apps.join(', ') || 'Empty';
+      button.title = [...apps.keys()].join(', ') || 'Empty';
+      // Keep special icons cached between menu openings.
+      if (!hidden) updateIcons(button, apps, liveHandles);
+      if (name === activeSpecial) activeApps = apps;
     }
+    const label = activeSpecial || '✦';
+    if (specialToggle.firstChild.nodeValue !== label) specialToggle.firstChild.nodeValue = label;
+    specialToggle.classList.toggle('focused', Boolean(activeSpecial));
+    specialToggle.title = activeSpecial ? buttons.get(activeSpecial).title : 'Special workspaces';
+    updateIcons(specialToggle, activeApps, liveHandles);
 
-    const displayed = glazewm.currentMonitor?.children?.find(workspace => workspace.isDisplayed);
-    const focusedName = displayed?.name;
-    const focusedSpecial = special.includes(focusedName);
-    specialToggle.textContent = focusedSpecial ? focusedName : '✦';
-    specialToggle.classList.toggle('focused', focusedSpecial);
+    for (const handle of iconCache.keys()) {
+      if (!liveHandles.has(handle)) iconCache.delete(handle);
+    }
+    void loadIcons(liveHandles);
     const window = glazewm.currentMonitor?.id === glazewm.focusedMonitor?.id
       ? glazewm.focusedContainer : null;
     const title = window?.type === 'window' ? [window.title, window.processName].filter(Boolean).join(' — ') : '';

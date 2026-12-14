@@ -1,6 +1,8 @@
 // Build with .NET Framework csc.exe /target:winexe hide-bar.cs.
 using System;
 using System.Diagnostics;
+using System.Drawing;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -100,6 +102,8 @@ internal static class HideBar
             if (!EventWaitHandle.TryOpenExisting(EventName(bar), out toggle)) return;
             using (toggle) toggle.Set();
         }
+        else if (args.Length > 1 && args[0] == "--icons")
+            ServeIcons(args);
         else if (args.Length == 3 && args[0] == "--watch" &&
             int.TryParse(args[1], out point.X) && int.TryParse(args[2], out point.Y))
         {
@@ -154,6 +158,60 @@ internal static class HideBar
                 else if (startupTicks > 0 && --startupTicks == 0 && IsOwnedBy(bar, processId))
                     AlignDockedBar(bar);
             }
+        }
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr wParam,
+        IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+
+    [DllImport("user32.dll", EntryPoint = "GetClassLongPtrW")]
+    private static extern IntPtr GetClassIcon(IntPtr window, int index);
+
+    private static Icon WindowIcon(IntPtr window)
+    {
+        uint pid;
+        if (GetWindowThreadProcessId(window, out pid) == 0) return null;
+
+        // WM_GETICON and class icons are borrowed. Clone before disposing.
+        IntPtr handle;
+        if (SendMessageTimeout(window, 0x7F, new IntPtr(1), IntPtr.Zero, 2, 100, out handle)
+            == IntPtr.Zero) handle = IntPtr.Zero;
+        if (handle == IntPtr.Zero && IntPtr.Size == 8) handle = GetClassIcon(window, -14);
+        if (handle == IntPtr.Zero)
+            SendMessageTimeout(window, 0x7F, new IntPtr(2), IntPtr.Zero, 2, 100, out handle);
+        if (handle != IntPtr.Zero) return (Icon)Icon.FromHandle(handle).Clone();
+        using (var process = Process.GetProcessById((int)pid))
+            return Icon.ExtractAssociatedIcon(process.MainModule.FileName);
+    }
+
+    private static void ServeIcons(string[] args)
+    {
+        for (int i = 1; i < args.Length; i++)
+        {
+            long window;
+            if (!long.TryParse(args[i], out window)) continue;
+            var png = "";
+            try
+            {
+                using (var icon = WindowIcon(new IntPtr(window)))
+                {
+                    if (icon != null)
+                    using (var original = icon.ToBitmap())
+                    using (var bitmap = new Bitmap(original, 24, 24))
+                    using (var stream = new MemoryStream())
+                    {
+                        bitmap.Save(stream, System.Drawing.Imaging.ImageFormat.Png);
+                        png = Convert.ToBase64String(stream.ToArray());
+                    }
+                }
+            }
+            catch (Exception error)
+            {
+                // A window can disappear or deny access while the request is queued.
+                Console.Error.WriteLine("Workspace icon: " + error.Message);
+            }
+            Notify(window + " " + png);
         }
     }
 

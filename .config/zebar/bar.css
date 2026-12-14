@@ -133,3 +133,30 @@ button.drop-target {
 @media (prefers-reduced-motion: no-preference) {
   #workspaces.reordering button:not(.dragging) { transition: transform 120ms ease-out; }
 }
+
+#workspaces button, #special, #special-workspaces button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+.app-icons {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  pointer-events: none;
+}
+.app-icons > :not(small) {
+  width: 16px;
+  height: 16px;
+  line-height: 16px;
+  border-radius: 3px;
+}
+.app-icons > span { background: color-mix(in srgb, currentColor 15%, transparent); }
+.app-icons img { filter: drop-shadow(0 1px 1px #0005); }
+@media (max-width: 1200px) {
+  #workspaces button { padding-inline: 4px; gap: 3px; }
+  .app-icons { gap: 2px; }
+  .app-icons > :not(small) { width: 14px; height: 14px; line-height: 14px; }
+}
