@@ -12,8 +12,9 @@ general:
   # Commands to run after the WM config is reloaded.
   config_reload_commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/scratchpad-host.exe --scratchpad-listen']
 
-  # Whether to automatically focus windows underneath the cursor.
-  focus_follows_cursor: true
+  # The resident helper handles hover focus and keeps floating focus over tiles
+  # on the same workspace until a click, shortcut, or another floating window takes focus.
+  focus_follows_cursor: false
 
   # Whether to switch back and forth between the previously focused
   # workspace when focusing the current workspace.
@@ -123,16 +124,47 @@ window_behavior:
       shown_on_top: false
 
 workspaces:
-  - name: '1'
-  - name: '2'
-  - name: '3'
-  - name: '4'
-  - name: '5'
-  - name: '6'
-  - name: '7'
-  - name: '8'
-  - name: '9'
-  - name: '10'
+  # The MSI and BenQ each have their own ten numbered slots.
+  - name: 'L1'
+    bind_to_monitor: 0
+  - name: 'L2'
+    bind_to_monitor: 0
+  - name: 'L3'
+    bind_to_monitor: 0
+  - name: 'L4'
+    bind_to_monitor: 0
+  - name: 'L5'
+    bind_to_monitor: 0
+  - name: 'L6'
+    bind_to_monitor: 0
+  - name: 'L7'
+    bind_to_monitor: 0
+  - name: 'L8'
+    bind_to_monitor: 0
+  - name: 'L9'
+    bind_to_monitor: 0
+  - name: 'L10'
+    bind_to_monitor: 0
+  - name: 'R1'
+    bind_to_monitor: 1
+  - name: 'R2'
+    bind_to_monitor: 1
+  - name: 'R3'
+    bind_to_monitor: 1
+  - name: 'R4'
+    bind_to_monitor: 1
+  - name: 'R5'
+    bind_to_monitor: 1
+  - name: 'R6'
+    bind_to_monitor: 1
+  - name: 'R7'
+    bind_to_monitor: 1
+  - name: 'R8'
+    bind_to_monitor: 1
+  - name: 'R9'
+    bind_to_monitor: 1
+  - name: 'R10'
+    bind_to_monitor: 1
   - name: 'W'
   - name: 'G'
     # MSI MAG 272Q X50 is the left-hand display (GlazeWM index 0).
@@ -182,7 +214,7 @@ window_rules:
 keybindings:
   - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/zebar/hide-bar.exe']
     bindings: ['alt+escape']
-  - commands: ['shell-exec wt.exe -w new']
+  - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --close-workspace']
     bindings: ['alt+q']
   - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --focus-left']
     bindings: ['alt+h']
@@ -221,46 +253,46 @@ keybindings:
     bindings: ['alt+e']
   - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --stash A']
     bindings: ['alt+shift+a', 'alt+control+shift+a']
-  # Bring the selected workspace to the current monitor and focus it.
+  # Select a numbered workspace on the focused monitor.
   - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --bring 1']
     bindings: ['alt+1']
-  - commands: ['move --workspace 1']
+  - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --send 1']
     bindings: ['alt+shift+1']
   - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --bring 2']
     bindings: ['alt+2']
-  - commands: ['move --workspace 2']
+  - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --send 2']
     bindings: ['alt+shift+2']
   - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --bring 3']
     bindings: ['alt+3']
-  - commands: ['move --workspace 3']
+  - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --send 3']
     bindings: ['alt+shift+3']
   - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --bring 4']
     bindings: ['alt+4']
-  - commands: ['move --workspace 4']
+  - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --send 4']
     bindings: ['alt+shift+4']
   - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --bring 5']
     bindings: ['alt+5']
-  - commands: ['move --workspace 5']
+  - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --send 5']
     bindings: ['alt+shift+5']
   - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --bring 6']
     bindings: ['alt+6']
-  - commands: ['move --workspace 6']
+  - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --send 6']
     bindings: ['alt+shift+6']
   - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --bring 7']
     bindings: ['alt+7']
-  - commands: ['move --workspace 7']
+  - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --send 7']
     bindings: ['alt+shift+7']
   - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --bring 8']
     bindings: ['alt+8']
-  - commands: ['move --workspace 8']
+  - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --send 8']
     bindings: ['alt+shift+8']
   - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --bring 9']
     bindings: ['alt+9']
-  - commands: ['move --workspace 9']
+  - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --send 9']
     bindings: ['alt+shift+9']
   - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --bring 10']
     bindings: ['alt+0']
-  - commands: ['move --workspace 10']
+  - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --send 10']
     bindings: ['alt+shift+0']
   - commands: ['shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --stash W']
     bindings: ['alt+shift+w']

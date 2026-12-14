@@ -66,7 +66,7 @@ button {
   border-radius: 4px;
   cursor: pointer;
 }
-button.occupied, #special { border-color: var(--surface-variant); }
+button.occupied, #new-workspace, #special { border-color: var(--surface-variant); }
 button.displayed {
   background: color-mix(in srgb, var(--primary) 45%, transparent);
   color: var(--on-primary);
@@ -80,16 +80,38 @@ button.focused {
   font-weight: bold;
 }
 button:hover, button:focus-visible { border-color: var(--surface-tint); }
+@keyframes workspace-attention {
+  50% { background-color: var(--error); color: var(--background); }
+}
+button.attention:not(.drop-target), #special.attention {
+  border-color: var(--error);
+  animation: workspace-attention 1.4s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  button.attention:not(.drop-target), #special.attention {
+    animation: none;
+    background: var(--error);
+    color: var(--background);
+  }
+}
+button.drop-target {
+  background: var(--primary);
+  color: var(--on-primary);
+  outline: 2px solid var(--surface-tint);
+  outline-offset: 1px;
+}
+#new-workspace { font-size: 20px; line-height: 1; }
 #theme-toggle { font-family: "Segoe UI Symbol", sans-serif; }
 #theme-toggle:disabled { cursor: default; opacity: 0.6; }
-#special-workspaces {
+#empty-workspaces, #special-workspaces {
   gap: 2px;
   font-size: 14px;
   background: var(--background);
   border-radius: 6px;
   border: 1px solid var(--surface-variant);
 }
-#special-workspaces button { min-width: 24px; padding: 0 5px; }
+#empty-workspaces button, #special-workspaces button { min-width: 24px; padding: 0 5px; }
+.bar:has(#empty-workspaces:not([hidden])) #focused-window,
 .bar:has(#special[aria-expanded="true"]) #focused-window { visibility: hidden; }
 #battery.low, #network.offline { color: var(--error); }
 
@@ -97,4 +119,17 @@ button:hover, button:focus-visible { border-color: var(--surface-tint); }
   .bar { padding-inline: 8px; gap: 8px; }
   .left, .right, nav { gap: 4px; }
   #workspaces button { min-width: 24px; padding-inline: 4px; }
+}
+
+#workspaces { user-select: none; touch-action: none; }
+#workspaces.reordering button { cursor: grabbing; }
+#workspaces .dragging {
+  position: relative;
+  z-index: 1;
+  background: var(--primary);
+  color: var(--on-primary);
+  box-shadow: 0 2px 6px #0006;
+}
+@media (prefers-reduced-motion: no-preference) {
+  #workspaces.reordering button:not(.dragging) { transition: transform 120ms ease-out; }
 }

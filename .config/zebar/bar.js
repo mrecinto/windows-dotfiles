@@ -2,6 +2,7 @@ import * as zebar from 'https://esm.sh/zebar@3.3.1?bundle';
 
 const get = id => document.getElementById(id);
 const numbered = Array.from({ length: 10 }, (_, index) => String(index + 1));
+const dynamicNumbers = new Set(['G', ...numbered]);
 const special = ['W', 'A', 'S', 'D', 'I', 'O'];
 const specialToggle = get('special');
 const specialMenu = get('special-workspaces');
@@ -17,6 +18,33 @@ function showSpecial(show) {
   specialToggle.setAttribute('aria-expanded', String(show));
 }
 
+// Match the hardware IDs used by the GlazeWM helpers.
+function side() {
+  const monitor = providers.outputMap.glazewm?.currentMonitor;
+  return monitor?.hardwareId === 'BNQ78E7' || (!monitor?.hardwareId && monitor?.x > 0) ? 'R' : 'L';
+}
+
+function workspaceName(label) {
+  return numbered.includes(label) ? side() + label : label;
+}
+
+const plus = get('new-workspace');
+const emptyMenu = get('empty-workspaces');
+// Keep the + stationary while the extra drop targets open to its right.
+const emptyTargets = new Map(numbered.map(name => {
+  const button = document.createElement('button');
+  button.textContent = name;
+  button.tabIndex = -1;
+  emptyMenu.append(button);
+  return [name, button];
+}));
+
+plus.addEventListener('click', () => {
+  providers.outputMap.glazewm?.runCommand(
+    `shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --new-workspace ${side()}`,
+  );
+});
+
 specialToggle.addEventListener('click', () => showSpecial(specialMenu.hidden));
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && !specialMenu.hidden) {
@@ -30,10 +58,11 @@ document.addEventListener('click', event => {
 
 function makeButton(name, parent, label = name) {
   const button = document.createElement('button');
+  button.hidden = dynamicNumbers.has(name);
   button.textContent = label;
   button.setAttribute('aria-label', `Workspace ${name}`);
   button.addEventListener('click', () => {
-    let command = `focus --workspace ${name}`;
+    let command = `focus --workspace ${workspaceName(name)}`;
     if (name === 'G' || special.includes(name)) {
       const action = name === 'G' ? '--bring' : '--special';
       command = `shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe ${action} ${name}`;
@@ -50,6 +79,147 @@ const buttons = new Map([
   ...numbered.map(name => [name, makeButton(name, get('workspaces'))]),
   ...special.map(name => [name, makeButton(name, specialMenu)]),
 ]);
+
+// Capture on the original button so ordinary clicks retain their usual target.
+const strip = get('workspaces');
+let reorder;
+let savingOrder = false;
+let suppressClick = false;
+
+strip.addEventListener('click', event => {
+  if (suppressClick && event.detail) event.stopImmediatePropagation();
+}, true);
+
+strip.addEventListener('pointerdown', event => {
+  if (event.button !== 0 || !event.isPrimary || reorder) return;
+  suppressClick = false;
+  if (savingOrder) return;
+  const names = numbered.filter(name => !buttons.get(name).hidden);
+  const tabs = names.map(name => buttons.get(name));
+  const from = tabs.indexOf(event.target);
+  if (from < 0) return;
+  const workspace = providers.outputMap.glazewm?.allWorkspaces.find(w => w.name === workspaceName(names[from]));
+  if (!workspace) return;
+  event.target.setPointerCapture(event.pointerId);
+  reorder = {
+    pointer: event.pointerId, id: workspace.id, from, to: from, start: event.clientX,
+    names, tabs, slots: tabs.map(tab => tab.getBoundingClientRect()), active: false,
+  };
+});
+
+function previewOrder(event) {
+  const drag = reorder;
+  if (!drag || event.pointerId !== drag.pointer) return;
+  const dx = event.clientX - drag.start;
+  if (!drag.active && Math.abs(dx) < 5) return;
+  drag.active = suppressClick = true;
+  const { from, slots, tabs } = drag;
+  const first = slots[0], last = slots[slots.length - 1];
+  const inside = event.clientX >= first.left && event.clientX <= last.right &&
+    event.clientY >= 0 && event.clientY < window.innerHeight;
+  const x = event.clientX;
+  let to = from;
+  if (inside) {
+    while (to < slots.length - 1 && x >= slots[to + 1].left) to++;
+    while (to > 0 && x <= slots[to - 1].right) to--;
+  }
+  drag.to = to;
+  strip.classList.add('reordering');
+  tabs.forEach((tab, index) => {
+    tab.classList.toggle('dragging', index === from);
+    let slot = index;
+    if (index > from && index <= to) slot--;
+    if (index < from && index >= to) slot++;
+    const offset = index === from
+      ? Math.max(first.left - slots[from].left, Math.min(dx, last.right - slots[from].right))
+      : slots[slot].left - slots[index].left;
+    tab.style.transform = 'translateX(' + offset + 'px)';
+  });
+}
+
+async function finishOrder(commit, transfer = false) {
+  if (!reorder) return;
+  const { from, to, pointer, id, names, tabs } = reorder;
+  reorder = null;
+  if (tabs[from].hasPointerCapture(pointer)) tabs[from].releasePointerCapture(pointer);
+  strip.classList.remove('reordering');
+  for (const tab of tabs) {
+    tab.classList.remove('dragging');
+    tab.style.removeProperty('transform');
+  }
+  if (!commit || (!transfer && from === to)) return;
+  savingOrder = true;
+  try {
+    const result = await zebar.shellExec(
+      'C:\\Users\\Matthew\\Personal\\dotfiles\\.config\\glazewm\\cycle-windows.exe',
+      transfer ? ['--transfer', id] : ['--reorder', names[from], names[to], id],
+    );
+    if (result.code) throw new Error(result.stderr || 'Workspace reorder failed');
+  } catch (error) {
+    console.warn('Workspace reorder:', error);
+  } finally {
+    savingOrder = false;
+  }
+}
+
+strip.addEventListener('pointermove', previewOrder);
+strip.addEventListener('pointerup', event => {
+  if (event.pointerId !== reorder?.pointer) return;
+  previewOrder(event);
+  // Pointer capture continues on the other display. The helper checks the
+  // physical cursor against the destination bar before moving the workspace.
+  const outside = event.clientX < 0 || event.clientX >= window.innerWidth ||
+    event.clientY < 0 || event.clientY >= window.innerHeight;
+  void finishOrder(true, reorder.active && outside);
+});
+for (const type of ['pointercancel', 'lostpointercapture']) {
+  strip.addEventListener(type, event => {
+    if (event.pointerId === reorder?.pointer) void finishOrder(false);
+  });
+}
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') void finishOrder(false);
+});
+
+function findWindow(container, handle) {
+  if (container.type === 'window') return Number(container.handle) === handle ? container : null;
+  for (const child of container.children ?? []) {
+    const match = findWindow(child, handle);
+    if (match) return match;
+  }
+}
+
+const pendingAttention = new Set();
+
+function requestAttention(handle) {
+  const state = providers.outputMap.glazewm;
+  for (const workspace of state?.allWorkspaces ?? []) {
+    const app = findWindow(workspace, handle);
+    if (!app) continue;
+    pendingAttention.add(app.id);
+    render();
+    return;
+  }
+}
+
+function attentionWorkspaces(state) {
+  const names = new Set();
+  const active = new Set();
+  function visit(container, name) {
+    if (pendingAttention.has(container.id) && !container.hasFocus &&
+        container.id !== state.focusedContainer?.id) {
+      active.add(container.id);
+      names.add(name);
+    }
+    for (const child of container.children ?? []) visit(child, name);
+  }
+  if (pendingAttention.size) {
+    for (const workspace of state.allWorkspaces) visit(workspace, workspace.name);
+    // Drop focused and closed windows, even if another app is still flashing.
+    for (const id of pendingAttention) if (!active.has(id)) pendingAttention.delete(id);
+  }
+  return names;
+}
 
 function workspaceApps(container) {
   if (container.type === 'window') return [container.processName];
@@ -68,22 +238,35 @@ function status(id, label, text, warn = false) {
 function render() {
   const { glazewm, battery, network, audio } = providers.outputMap;
   if (glazewm) {
+    const attention = attentionWorkspaces(glazewm);
+    specialToggle.classList.toggle('attention', special.some(name => attention.has(name)));
     const workspaces = new Map(glazewm.allWorkspaces.map(workspace => [workspace.name, workspace]));
     for (const [name, button] of buttons) {
-      const workspace = workspaces.get(name);
-      const apps = workspace ? [...new Set(workspaceApps(workspace).filter(Boolean))] : [];
+      const key = workspaceName(name);
+      const workspace = workspaces.get(key);
+      const windows = workspace ? workspaceApps(workspace) : [];
+      const apps = [...new Set(windows.filter(Boolean))];
+      const hidden = (name === 'G' && side() !== 'L') || dynamicNumbers.has(name) && !windows.length &&
+        !workspace?.isDisplayed && !workspace?.hasFocus && glazewm.focusedWorkspace?.name !== key;
+      // A changed strip invalidates the button positions captured at drag start.
+      if (button.hidden !== hidden && reorder) void finishOrder(false);
+      button.hidden = hidden;
+      if (emptyTargets.has(name)) emptyTargets.get(name).hidden = !hidden;
+      button.classList.toggle('attention', attention.has(key));
       button.classList.toggle('focused', Boolean(workspace?.hasFocus));
       button.classList.toggle('displayed', Boolean(workspace?.isDisplayed));
-      button.classList.toggle('occupied', apps.length > 0);
+      button.classList.toggle('occupied', windows.length > 0);
       button.setAttribute('aria-pressed', String(Boolean(workspace?.hasFocus)));
       button.title = apps.join(', ') || 'Empty';
     }
 
-    const focusedName = glazewm.focusedWorkspace?.name;
+    const displayed = glazewm.currentMonitor?.children?.find(workspace => workspace.isDisplayed);
+    const focusedName = displayed?.name;
     const focusedSpecial = special.includes(focusedName);
     specialToggle.textContent = focusedSpecial ? focusedName : '✦';
     specialToggle.classList.toggle('focused', focusedSpecial);
-    const window = glazewm.focusedContainer;
+    const window = glazewm.currentMonitor?.id === glazewm.focusedMonitor?.id
+      ? glazewm.focusedContainer : null;
     const title = window?.type === 'window' ? [window.title, window.processName].filter(Boolean).join(' — ') : '';
     get('focused-window').textContent = title;
     get('focused-window').title = title;
@@ -233,8 +416,77 @@ async function watchAutoHide() {
     bar.classList.toggle('concealed', concealed);
     bar.inert = concealed;
   }
-  watcher.onStdout(line => setState(line.trim()));
-  watcher.onExit(() => setState('pin'));
+  let highlight;
+  function mark(button) {
+    if (highlight === button) return;
+    highlight?.classList.remove('drop-target');
+    highlight = button;
+    highlight?.classList.add('drop-target');
+  }
+
+  let hoverTimer;
+  let dragHandle;
+  function resetDrop() {
+    window.clearTimeout(hoverTimer);
+    hoverTimer = undefined;
+    dragHandle = undefined;
+    emptyMenu.hidden = true;
+    mark(null);
+  }
+
+  watcher.onStdout(line => {
+    const [event, handle, px, py] = line.trim().split(' ');
+    if (event === 'flash') return requestAttention(Number(handle));
+    if (event !== 'drag' && event !== 'drop') {
+      resetDrop();
+      if (event !== 'leave') setState(event);
+      return;
+    }
+    if (dragHandle !== handle) resetDrop();
+    dragHandle = handle;
+    const target = !bar.inert && document.elementFromPoint(px / devicePixelRatio, py / devicePixelRatio);
+    // Only hidden slots are free. An empty workspace displayed on either
+    // screen is already in use. Resolve again at release in case it changed.
+    const name = target === plus
+      ? numbered.find(id => buttons.get(id).hidden)
+      : numbered.find(id => buttons.get(id) === target ||
+          (emptyTargets.get(id) === target && buttons.get(id).hidden));
+    const workspaces = providers.outputMap.glazewm?.allWorkspaces ?? [];
+    let source;
+    let dragged;
+    if (name) {
+      for (source of workspaces) {
+        dragged = findWindow(source, Number(handle));
+        if (dragged) break;
+      }
+    }
+    const valid = dragged && source.name !== workspaceName(name);
+    if (event === 'drag') {
+      mark(valid ? target : null);
+      if (valid && target === plus) {
+        if (emptyMenu.hidden && hoverTimer === undefined) {
+          hoverTimer = window.setTimeout(() => {
+            showSpecial(false);
+            emptyMenu.hidden = false;
+          }, 500);
+        }
+      } else {
+        window.clearTimeout(hoverTimer);
+        hoverTimer = undefined;
+      }
+      return;
+    }
+    resetDrop();
+    if (valid) {
+      void zebar.shellExec('C:\\Program Files\\glzr.io\\GlazeWM\\cli\\glazewm.exe',
+        ['command', '--id', dragged.id, 'move', '--workspace', workspaceName(name)])
+        .catch(error => console.warn('Workspace drop:', error));
+    }
+  });
+  watcher.onExit(() => {
+    resetDrop();
+    setState('pin');
+  });
 }
 
 providers.onOutput(render);

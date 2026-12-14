@@ -113,6 +113,27 @@ internal static class HideBar
         return "Local\\ZebarAutoHide-" + bar.ToInt64();
     }
 
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y,
+        int width, int height, uint flags);
+
+    private static void AlignDockedBar(IntPtr bar)
+    {
+        // During a restart Zebar can position itself at the work-area edge,
+        // immediately below its own reservation. Use physical monitor coordinates.
+        var info = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
+        Rect rect;
+        if (!GetWindowRect(bar, out rect) ||
+            !GetMonitorInfo(MonitorFromWindow(bar, 0), ref info)) return;
+        var height = info.WorkArea.Top - info.Bounds.Top;
+        if (height <= 0 || rect.Top != info.WorkArea.Top ||
+            Math.Abs(rect.Bottom - rect.Top - height) > 2) return;
+
+        const uint noZOrder = 4, noActivate = 16;
+        SetWindowPos(bar, IntPtr.Zero, rect.Left, info.Bounds.Top,
+            rect.Right - rect.Left, height, noZOrder | noActivate);
+    }
+
     private static void Watch(IntPtr bar)
     {
         uint processId;
@@ -121,12 +142,117 @@ internal static class HideBar
         using (var toggle = new EventWaitHandle(false, EventResetMode.AutoReset, EventName(bar), out created))
         {
             if (!created) return;
+            AlignDockedBar(bar);
+            var eventThread = new Thread(() => WatchWindowEvents(bar)) { IsBackground = true };
+            eventThread.Start();
+            // Recheck once after the shell finishes docking both monitors.
+            int startupTicks = 4;
             while (IsOwnedBy(bar, processId))
             {
                 if (toggle.WaitOne(250) && IsOwnedBy(bar, processId))
                     AutoHide(bar, processId, toggle);
+                else if (startupTicks > 0 && --startupTicks == 0 && IsOwnedBy(bar, processId))
+                    AlignDockedBar(bar);
             }
         }
+    }
+
+    private delegate void WinEvent(IntPtr hook, uint kind, IntPtr window,
+        int objectId, int childId, uint thread, uint time);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module,
+        WinEvent callback, uint process, uint thread, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int key);
+
+    // Receive taskbar attention requests on the same message loop as drag events.
+    private sealed class AttentionListener : System.Windows.Forms.NativeWindow
+    {
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int RegisterWindowMessage(string name);
+
+        [DllImport("user32.dll")]
+        private static extern bool RegisterShellHookWindow(IntPtr window);
+
+        private readonly int shellMessage = RegisterWindowMessage("SHELLHOOK");
+
+        public AttentionListener()
+        {
+            CreateHandle(new System.Windows.Forms.CreateParams());
+            if (!RegisterShellHookWindow(Handle))
+                Console.Error.WriteLine("Could not register Zebar shell listener.");
+        }
+
+        protected override void WndProc(ref System.Windows.Forms.Message message)
+        {
+            const int HSHELL_FLASH = 0x8006;
+            if (shellMessage != 0 && message.Msg == shellMessage &&
+                message.WParam.ToInt64() == HSHELL_FLASH)
+                Notify("flash " + message.LParam.ToInt64());
+            base.WndProc(ref message);
+        }
+    }
+
+    private static void WatchWindowEvents(IntPtr bar)
+    {
+        const uint moveStart = 10, moveEnd = 11;
+        var moving = IntPtr.Zero;
+        var initial = new Rect();
+        var hovering = false;
+        var moved = false;
+        var timer = new System.Windows.Forms.Timer { Interval = 16 };
+
+        Action<bool> report = drop =>
+        {
+            Point cursor;
+            Rect bounds, current;
+            // GlazeWM can retile the window before the end event arrives.
+            // Remember a translation observed during the drag, excluding resizes.
+            if (!moved && GetWindowRect(moving, out current))
+                moved = current.Right - current.Left == initial.Right - initial.Left &&
+                    current.Bottom - current.Top == initial.Bottom - initial.Top &&
+                    (current.Left != initial.Left || current.Top != initial.Top);
+            if (moved && GetCursorPos(out cursor) && GetWindowRect(bar, out bounds) &&
+                cursor.X >= bounds.Left && cursor.X < bounds.Right &&
+                cursor.Y >= bounds.Top && cursor.Y < bounds.Bottom)
+            {
+                Notify((drop ? "drop " : "drag ") + moving.ToInt64() + " " +
+                    (cursor.X - bounds.Left) + " " + (cursor.Y - bounds.Top));
+                hovering = !drop;
+            }
+            else if (hovering)
+            {
+                Notify("leave");
+                hovering = false;
+            }
+        };
+
+        timer.Tick += (sender, args) => report(false);
+        WinEvent callback = (hook, kind, window, obj, child, thread, time) =>
+        {
+            if (kind == moveStart && GetAsyncKeyState(1) < 0 &&
+                GetWindowRect(window, out initial))
+            {
+                moved = false;
+                moving = window;
+                timer.Start();
+            }
+            else if (kind == moveEnd && moving != IntPtr.Zero && window == moving)
+            {
+                timer.Stop();
+                if (GetAsyncKeyState(1) >= 0) report(true);
+                if (hovering) Notify("leave");
+                hovering = false;
+                moving = IntPtr.Zero;
+            }
+        };
+        var attention = new AttentionListener();
+        SetWinEventHook(moveStart, moveEnd, IntPtr.Zero, callback, 0, 0, 0);
+        System.Windows.Forms.Application.Run();
+        GC.KeepAlive(attention);
+        GC.KeepAlive(callback);
     }
 
     private static void AutoHide(IntPtr bar, uint processId, EventWaitHandle toggle)
@@ -145,22 +271,53 @@ internal static class HideBar
         };
         if (SHAppBarMessage(RemoveAppBar, ref data) == UIntPtr.Zero) return;
 
-        var revealed = false;
+        var workspaceSignal = @"Local\ZebarSpecialWorkspace-" + monitor.ToInt64();
+        var temporarilyRevealed = SpecialWorkspaceDisplayed(workspaceSignal);
+        var revealed = temporarilyRevealed;
         var clipped = false;
         var armed = false;
         var clock = Stopwatch.StartNew();
         long changed = 0;
         long pointerSince = -1;
+        long nextWorkspaceCheck = 0;
+
+        Action<bool> setRevealed = show =>
+        {
+            if (revealed == show) return;
+            revealed = show;
+            changed = clock.ElapsedMilliseconds;
+            pointerSince = -1;
+            if (show && clipped)
+            {
+                SetWindowRgn(bar, IntPtr.Zero, true);
+                clipped = false;
+            }
+            Notify(show ? "reveal" : "conceal");
+        };
 
         try
         {
-            Notify("conceal");
+            Notify(revealed ? "reveal" : "conceal");
             while (!toggle.WaitOne(15) && IsOwnedBy(bar, processId))
             {
                 if (!GetMonitorInfo(monitor, ref info) || MonitorFromWindow(bar, 0) != monitor)
                     break;
 
                 var now = clock.ElapsedMilliseconds;
+                if (now >= nextWorkspaceCheck)
+                {
+                    nextWorkspaceCheck = now + 50;
+                    var displayed = SpecialWorkspaceDisplayed(workspaceSignal);
+                    if (displayed != temporarilyRevealed)
+                    {
+                        temporarilyRevealed = displayed;
+                        setRevealed(displayed);
+                        armed = false;
+                        pointerSince = -1;
+                    }
+                }
+                if (temporarilyRevealed) continue;
+
                 if (!revealed && !clipped && now - changed >= SlideTime)
                 {
                     var empty = CreateRectRgn(0, 0, 0, 0);
@@ -189,15 +346,7 @@ internal static class HideBar
 
                 if (pointerSince < 0) pointerSince = now;
                 if (now - pointerSince < (revealed ? 250 : 90)) continue;
-                pointerSince = -1;
-                changed = now;
-                revealed = !revealed;
-                if (revealed && clipped)
-                {
-                    SetWindowRgn(bar, IntPtr.Zero, true);
-                    clipped = false;
-                }
-                Notify(revealed ? "reveal" : "conceal");
+                setRevealed(!revealed);
             }
         }
         finally
@@ -216,6 +365,13 @@ internal static class HideBar
                 Notify("pin");
             }
         }
+    }
+
+    private static bool SpecialWorkspaceDisplayed(string signalName)
+    {
+        EventWaitHandle signal;
+        if (!EventWaitHandle.TryOpenExisting(signalName, out signal)) return false;
+        using (signal) return signal.WaitOne(0);
     }
 
     private static void Notify(string state)

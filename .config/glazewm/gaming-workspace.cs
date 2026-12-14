@@ -79,7 +79,12 @@ internal static partial class CycleWindows
 
     private static Dictionary<string, object> FocusedGamingMonitor(ClientWebSocket socket, CancellationToken token)
     {
-        return ScratchpadMonitors(socket, token).FirstOrDefault(monitor =>
+        return FocusedGamingMonitor(ScratchpadMonitors(socket, token));
+    }
+
+    private static Dictionary<string, object> FocusedGamingMonitor(Dictionary<string, object>[] monitors)
+    {
+        return monitors.FirstOrDefault(monitor =>
         {
             if (!Equals(monitor["hasFocus"], true)) return false;
             var gameWorkspace = WorkspaceOnMonitor(monitor, "G");
@@ -134,6 +139,11 @@ internal static partial class CycleWindows
             SetPhysicalCursorPos(bounds.Left + (bounds.Right - bounds.Left) / 2,
                 bounds.Top + (bounds.Bottom - bounds.Top) / 2);
 
+        ActivateWindow(target);
+    }
+
+    private static void ActivateWindow(IntPtr target)
+    {
         if (SetForegroundWindow(target)) return;
         // Request foreground access with a zero-motion input, without clicking or typing.
         SendInput(1, new NativeMouseInput[1], Marshal.SizeOf(typeof(NativeMouseInput)));

@@ -3,6 +3,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Drawing;
+using System.Windows.Forms;
 using System.Linq;
 using System.Net.WebSockets;
 using System.Runtime.InteropServices;
@@ -31,9 +33,6 @@ internal static partial class CycleWindows
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int key);
 
-    [DllImport("user32.dll")]
-    private static extern void keybd_event(byte key, byte scanCode, uint flags, UIntPtr extraInfo);
-
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetClassName(IntPtr window, StringBuilder className, int length);
 
@@ -60,8 +59,16 @@ internal static partial class CycleWindows
     {
         if (args.Length == 0 && SignalScratchpadCycle()) return 0;
 
-        if (args.Length == 1)
+        if (args.Length == 1 || (args.Length == 2 && args[0] == "--new-workspace"))
         {
+            if (args[0] == "--new-workspace")
+            {
+                // Route Zebar's + through the resident Alt+C handler, including its pause guard.
+                var host = FindWindow(null, HotkeysWindowTitle);
+                return host != IntPtr.Zero && PostMessage(host, NewWorkspaceMessage,
+                    new IntPtr('C'), new IntPtr(args.Length == 1 ? 0 : args[1] == "R" ? 2 : 1)) ? 0 : 1;
+            }
+            if (args[0] == "--close-workspace") return CloseWorkspace();
             if (args[0] == "--scratchpad-listen") return RunScratchpadHotkeys();
             if (args[0] == "--scratchpad-stop") return StopScratchpadHotkeys();
             if (args[0] == "--scratchpad") return RunScratchpad();
@@ -74,13 +81,22 @@ internal static partial class CycleWindows
             if (args[0] == "--stash") return StashSpecialWorkspace(args[1]);
         }
 
+        int from = 0, to = 0;
+        Guid source = Guid.Empty;
+        var reorder = args.Length == 4 && args[0] == "--reorder" &&
+            int.TryParse(args[1], out from) && from >= 1 && from <= 10 &&
+            int.TryParse(args[2], out to) && to >= 1 && to <= 10 && from != to &&
+            Guid.TryParse(args[3], out source);
+        Guid transferId = Guid.Empty;
+        var transfer = args.Length == 2 && args[0] == "--transfer" && Guid.TryParse(args[1], out transferId);
+        var send = args.Length == 2 && args[0] == "--send" && IsSlot(args[1]);
         var bringWorkspace = args.Length == 2 && args[0] == "--bring" &&
             IsWorkspaceName(args[1]);
         var workspaceMoveDirection = args.Length == 2 && args[0] == MoveToOtherMonitor &&
             new[] { "left", "right" }.Contains(args[1]) ? args[1] : null;
         var focusDirection = args.Length == 1 && args[0].StartsWith(FocusPrefix, StringComparison.Ordinal)
             ? args[0].Substring(FocusPrefix.Length) : null;
-        if ((args.Length > 1 && !bringWorkspace && workspaceMoveDirection == null) || (args.Length == 1 &&
+        if ((args.Length > 1 && !transfer && !send && !reorder && !bringWorkspace && workspaceMoveDirection == null) || (args.Length == 1 &&
             args[0] != MoveToOtherMonitor &&
             !(focusDirection != null && new[] { "left", "down", "up", "right" }.Contains(focusDirection)) &&
             !IsWorkspaceName(args[0])))
@@ -94,16 +110,27 @@ internal static partial class CycleWindows
             {
                 var token = timeout.Token;
                 socket.ConnectAsync(new Uri("ws://127.0.0.1:6123"), token).GetAwaiter().GetResult();
-                if (bringWorkspace)
+                if (reorder)
+                    WithWorkspaceLock(() => ReorderWorkspace(socket, token, from, to, source));
+                else if (transfer)
+                    WithWorkspaceLock(() => MoveWorkspaceToOtherMonitor(socket, token, null, transferId));
+                else if (send || (bringWorkspace && IsSlot(args[1])) || IsSlot(destination))
+                {
+                    var monitor = ScratchpadMonitors(socket, token).Single(m => Equals(m["hasFocus"], true));
+                    var name = Prefix(monitor) + (destination ?? args[1]);
+                    if (send || bringWorkspace)
+                        Request(socket, token, "command " + (send ? "move" : "focus") + " --workspace " + name);
+                    else
+                        WithWorkspaceLock(() => HandleWorkspaceWindows(socket, token, name));
+                }
+                else if (bringWorkspace)
                     BringWorkspace(socket, token, args[1]);
                 else if (focusDirection != null)
                     FocusDirection(socket, token, focusDirection);
                 else if (destination == MoveToOtherMonitor || workspaceMoveDirection != null)
-                    MoveWorkspaceToOtherMonitor(socket, token, workspaceMoveDirection);
+                    WithWorkspaceLock(() => MoveWorkspaceToOtherMonitor(socket, token, workspaceMoveDirection));
                 else
                     HandleWorkspaceWindows(socket, token, destination);
-                if (args.Length == 0 || bringWorkspace)
-                    ReassertHeldAlt();
                 socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", token).GetAwaiter().GetResult();
             }
 
@@ -114,18 +141,6 @@ internal static partial class CycleWindows
             Console.Error.WriteLine(error.Message);
             return 1;
         }
-    }
-
-    private static void ReassertHeldAlt()
-    {
-        const byte leftAlt = 0xA4, rightAlt = 0xA5;
-        const uint extendedKey = 0x0001;
-        // AltSnap can disarm on the workspace key even though Windows still sees Alt held.
-        // A repeated down event rearms it, and the physical release still ends the hold.
-        if (GetAsyncKeyState(leftAlt) < 0)
-            keybd_event(leftAlt, 0x38, 0, UIntPtr.Zero);
-        else if (GetAsyncKeyState(rightAlt) < 0)
-            keybd_event(rightAlt, 0x38, extendedKey, UIntPtr.Zero);
     }
 
     private static void FocusDirection(ClientWebSocket socket, CancellationToken token, string direction)
@@ -149,35 +164,60 @@ internal static partial class CycleWindows
                 bounds.Top + (bounds.Bottom - bounds.Top) / 2);
     }
 
-    private static void MoveWorkspaceToOtherMonitor(ClientWebSocket socket, CancellationToken token,
-        string requestedDirection)
+    private static bool IsSlot(string name)
     {
-        var data = (Dictionary<string, object>)Request(socket, token, "query monitors")["data"];
-        var monitors = ((object[])data["monitors"]).Cast<Dictionary<string, object>>().ToArray();
-        var sourceIndex = Array.FindIndex(monitors, monitor => Equals(monitor["hasFocus"], true));
-        if (sourceIndex < 0) return;
+        int number;
+        return int.TryParse(name, out number) && number >= 1 && number <= 10 && name == number.ToString();
+    }
 
-        var source = monitors[sourceIndex];
-        var displayed = ((object[])source["children"]).Cast<Dictionary<string, object>>()
-            .FirstOrDefault(workspace => Equals(workspace["isDisplayed"], true));
-        if (displayed == null || Equals(displayed["name"], "G")) return;
-        var moveCommand = "command --id " + Guid.Parse((string)displayed["id"]) + " move-workspace --direction ";
+    private static bool IsLocal(string name)
+    {
+        return !string.IsNullOrEmpty(name) && (name[0] == 'L' || name[0] == 'R') && IsSlot(name.Substring(1));
+    }
 
-        if (requestedDirection != null)
+    private static string Prefix(Dictionary<string, object> monitor)
+    {
+        return Equals(monitor["hardwareId"], "BNQ78E7") ? "R" : "L";
+    }
+
+    private static void MoveWorkspaceToOtherMonitor(ClientWebSocket socket, CancellationToken token,
+        string requestedDirection, Guid? dragged = null)
+    {
+        var monitors = ScratchpadMonitors(socket, token);
+        if (monitors.Length != 2) return;
+        var source = monitors.FirstOrDefault(m => dragged.HasValue
+            ? ScratchpadChildren(m).Any(w => Equals(w["id"], dragged.Value.ToString()))
+            : Equals(m["hasFocus"], true));
+        if (source == null) return;
+        var workspace = ScratchpadChildren(source).FirstOrDefault(w => dragged.HasValue
+            ? Equals(w["id"], dragged.Value.ToString()) : Equals(w["isDisplayed"], true));
+        if (workspace == null || !IsLocal((string)workspace["name"])) return;
+        var target = monitors.Single(m => m != source);
+        var direction = DirectionToMonitor(monitors, source, target);
+        if (direction == null || (requestedDirection != null && direction != requestedDirection)) return;
+        if (dragged.HasValue)
         {
-            Request(socket, token, moveCommand + requestedDirection);
-            return;
+            Point cursor;
+            if (!GetPhysicalCursorPos(out cursor)) return;
+            var x = cursor.X - Convert.ToInt32(target["x"]);
+            var y = cursor.Y - Convert.ToInt32(target["y"]);
+            if (x < 0 || x >= Convert.ToInt32(target["width"]) || y < 0 ||
+                y >= 36 * Convert.ToDouble(target["scaleFactor"] ?? 1)) return;
         }
-
-        for (var offset = 1; offset < monitors.Length; offset++)
+        var prefix = Prefix(target);
+        var free = Enumerable.Range(1, 10).Select(n => prefix + n)
+            .FirstOrDefault(n => !monitors.Any(m => WorkspaceOnMonitor(m, n) != null));
+        if (free == null) return;
+        var command = "command --id " + Guid.Parse((string)workspace["id"]);
+        var update = command + " update-workspace-config --name ";
+        Request(socket, token, update + free + " --bind-to-monitor " + (prefix == "L" ? 0 : 1));
+        try { Request(socket, token, command + " move-workspace --direction " + direction); }
+        catch
         {
-            var target = monitors[(sourceIndex + offset) % monitors.Length];
-            var direction = DirectionToMonitor(monitors, source, target);
-            if (direction == null) continue;
-
-            Request(socket, token, moveCommand + direction);
-            return;
+            Request(socket, token, update + workspace["name"] + " --bind-to-monitor " + (prefix == "L" ? 1 : 0));
+            throw;
         }
+        Request(socket, token, "command focus --workspace " + free);
     }
 
     private static void BringWorkspace(ClientWebSocket socket, CancellationToken token, string name,
@@ -211,7 +251,9 @@ internal static partial class CycleWindows
         {
             if (!toggleOnRefocus) return;
 
-            var origin = File.Exists(statePath) ? File.ReadAllText(statePath) : null;
+            var savedId = File.Exists(statePath) ? File.ReadAllText(statePath) : null;
+            var saved = ScratchpadChildren(target).FirstOrDefault(w => Equals(w["id"], savedId));
+            var origin = saved == null ? null : (string)saved["name"];
             if (origin == name || !IsReturnWorkspace(origin) || monitors.Any(monitor => monitor != target &&
                 ((object[])monitor["children"]).Cast<Dictionary<string, object>>()
                     .Any(workspace => Equals(workspace["name"], origin))))
@@ -245,7 +287,7 @@ internal static partial class CycleWindows
         if (toggleOnRefocus && IsReturnWorkspace(currentName))
         {
             Directory.CreateDirectory(stateDirectory);
-            File.WriteAllText(statePath, currentName);
+            File.WriteAllText(statePath, (string)current["id"]);
         }
     }
 
@@ -279,14 +321,12 @@ internal static partial class CycleWindows
 
     private static bool IsWorkspaceName(string name)
     {
-        return IsReturnWorkspace(name) || (name.Length == 1 && LetterWorkspaces.Contains(name));
+        return IsSlot(name) || IsReturnWorkspace(name) || (name.Length == 1 && LetterWorkspaces.Contains(name));
     }
 
     private static bool IsReturnWorkspace(string name)
     {
-        int number;
-        return name == "G" ||
-            (int.TryParse(name, out number) && number >= 1 && number <= 10 && name == number.ToString());
+        return name == "G" || IsLocal(name);
     }
 
     private static string DirectionToMonitor(Dictionary<string, object>[] monitors,
@@ -313,6 +353,290 @@ internal static partial class CycleWindows
             if (adjacent == target) return direction;
         }
         return null;
+    }
+
+    private static Dictionary<string, object> BarPalette()
+    {
+        try
+        {
+            var file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "WallpaperZebar", "active.json");
+            var cache = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(file));
+            return (Dictionary<string, object>)cache["palette"];
+        }
+        catch (IOException) { }
+        catch (ArgumentException) { }
+        return new Dictionary<string, object>();
+    }
+
+    private static System.Drawing.Drawing2D.GraphicsPath RoundedOutline(Control control, int radius)
+    {
+        var path = new System.Drawing.Drawing2D.GraphicsPath();
+        int d = radius * 2, right = control.Width - d - 1, bottom = control.Height - d - 1;
+        path.AddArc(0, 0, d, d, 180, 90);
+        path.AddArc(right, 0, d, d, 270, 90);
+        path.AddArc(right, bottom, d, d, 0, 90);
+        path.AddArc(0, bottom, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
+    private const string CloseWorkspaceMutex = @"Local\GlazeWM-CloseWorkspace";
+
+    private static bool ConfirmWorkspaceClose(string name, int count, Rectangle monitor)
+    {
+        Application.EnableVisualStyles();
+        var palette = BarPalette();
+        Func<string, string, Color> color = (key, fallback) =>
+            ColorTranslator.FromHtml(palette.ContainsKey(key) ? (string)palette[key] : fallback);
+        var background = color("background", "#11140f");
+        var text = color("on_background", "#e1e4da");
+        var accent = color("primary", "#a4d396");
+        var outline = color("surface_variant", "#43483f");
+        using (var font = new Font("JetBrainsMono NFM", 16f, GraphicsUnit.Pixel))
+        using (var bold = new Font(font, FontStyle.Bold))
+        using (var dialog = new Form {
+            Text = "Close workspace " + name + "?",
+            FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false,
+            TopMost = true, KeyPreview = true, BackColor = background, ForeColor = text,
+            StartPosition = FormStartPosition.Manual, ClientSize = new Size(390, 148),
+            Font = font
+        })
+        {
+            var yes = new Button { Text = "Yes (y)", DialogResult = DialogResult.Yes,
+                BackColor = accent, ForeColor = color("on_primary", "#10380c"), Font = bold,
+                Bounds = new Rectangle(22, 90, 169, 36) };
+            var no = new Button { Text = "No (n)", DialogResult = DialogResult.No,
+                Bounds = new Rectangle(199, 90, 169, 36) };
+            foreach (var button in new[] { yes, no })
+            {
+                button.FlatStyle = FlatStyle.Flat;
+                button.FlatAppearance.BorderSize = 0;
+                button.FlatAppearance.MouseOverBackColor = button.BackColor;
+                button.FlatAppearance.MouseDownBackColor = outline;
+                using (var shape = RoundedOutline(button, 4)) button.Region = new Region(shape);
+                button.Paint += (sender, e) =>
+                {
+                    var hover = button.ClientRectangle.Contains(button.PointToClient(Cursor.Position));
+                    using (var pen = new Pen(hover || button.Focused ? accent : outline))
+                    using (var shape = RoundedOutline(button, 4))
+                        e.Graphics.DrawPath(pen, shape);
+                };
+            }
+            using (var shape = RoundedOutline(dialog, 9)) dialog.Region = new Region(shape);
+            dialog.Paint += (sender, e) =>
+            {
+                using (var shape = RoundedOutline(dialog, 9))
+                using (var pen = new Pen(accent)) e.Graphics.DrawPath(pen, shape);
+            };
+            dialog.Controls.AddRange(new Control[] { yes, no, new Label {
+                Bounds = new Rectangle(22, 18, 350, 28), Font = bold, ForeColor = accent,
+                Text = "Close workspace " + name + "?"
+            }, new Label {
+                Bounds = new Rectangle(22, 49, 350, 28),
+                Text = count + (count == 1 ? " window" : " windows")
+            } });
+            dialog.AcceptButton = yes;
+            dialog.CancelButton = no;
+            dialog.KeyDown += (sender, e) =>
+            {
+                bool yesKey = e.KeyCode == Keys.Enter || e.KeyCode == Keys.Y;
+                if (!yesKey && e.KeyCode != Keys.Escape && e.KeyCode != Keys.N) return;
+                e.SuppressKeyPress = true;
+                dialog.DialogResult = yesKey ? DialogResult.Yes : DialogResult.No;
+            };
+            dialog.Location = new System.Drawing.Point(monitor.X + (monitor.Width - dialog.Width) / 2,
+                monitor.Y + (monitor.Height - dialog.Height) / 2);
+            // An ignored GlazeWM window needs native keyboard focus as well as TopMost.
+            using (var retry = new System.Windows.Forms.Timer { Interval = 50 })
+            {
+                int attempts = 0;
+                dialog.Shown += (sender, e) =>
+                {
+                    ActivateWindow(dialog.Handle);
+                    yes.Focus();
+                    retry.Start();
+                };
+                retry.Tick += (sender, e) =>
+                {
+                    if (++attempts >= 8 || GetForegroundWindow() == dialog.Handle)
+                    {
+                        retry.Stop();
+                        return;
+                    }
+                    // Retry only during startup, after the shortcut has been released.
+                    if (GetAsyncKeyState(0x12) >= 0 && !ScratchpadHotkeys.MouseButtonHeld())
+                    {
+                        ActivateWindow(dialog.Handle);
+                        yes.Focus();
+                    }
+                };
+                return dialog.ShowDialog() == DialogResult.Yes;
+            }
+        }
+    }
+
+    private static int CloseWorkspace()
+    {
+        SetProcessDpiAwarenessContext(new IntPtr(-4));
+        bool first;
+        using (var guard = new Mutex(true, CloseWorkspaceMutex, out first))
+        {
+            if (!first) return 0;
+            try
+            {
+                var bounds = Rectangle.Empty;
+                string id = null, name = null;
+                var windows = new List<Dictionary<string, object>>();
+                WithScratchpadConnection((socket, token) =>
+                {
+                    var monitor = ScratchpadMonitors(socket, token).Single(m => Equals(m["hasFocus"], true));
+                    var active = ScratchpadChildren(monitor).Single(w => Equals(w["hasFocus"], true));
+                    name = (string)active["name"];
+                    if (!IsLocal(name)) return;
+                    id = (string)active["id"];
+                    bounds = new Rectangle(Convert.ToInt32(monitor["x"]), Convert.ToInt32(monitor["y"]),
+                        Convert.ToInt32(monitor["width"]), Convert.ToInt32(monitor["height"]));
+                    CollectWindows(active, windows, true);
+                });
+                if (id == null || (windows.Count > 0 && !ConfirmWorkspaceClose(name.Substring(1), windows.Count, bounds)))
+                    return 0;
+
+                // Recheck the exact set after confirmation. Never close a newly arrived window.
+                WithScratchpadConnection((socket, token) =>
+                {
+                    var requested = new HashSet<string>(windows.Select(w => (string)w["id"]));
+                    for (int attempt = 0; attempt < 18; attempt++)
+                    {
+                        var monitors = ScratchpadMonitors(socket, token);
+                        var monitor = monitors.FirstOrDefault(m => Equals(m["hasFocus"], true));
+                        if (monitor == null) return;
+                        var active = ScratchpadChildren(monitor).FirstOrDefault(w =>
+                            Equals(w["id"], id) && Equals(w["name"], name) && Equals(w["hasFocus"], true));
+                        if (active == null) return;
+                        var remaining = new List<Dictionary<string, object>>();
+                        CollectWindows(active, remaining, true);
+                        if (remaining.Count == 0)
+                        {
+                            // Leaving an empty numbered workspace lets GlazeWM retire it.
+                            var local = ScratchpadChildren(monitor).Where(w => !Equals(w["id"], id))
+                                .ToDictionary(w => (string)w["id"], w => (string)w["name"]);
+                            var next = ((object[])monitor["childFocusOrder"]).Cast<string>()
+                                .Where(local.ContainsKey).Select(key => local[key])
+                                .FirstOrDefault(IsLocal);
+                            if (next == null)
+                            {
+                                var used = monitors.SelectMany(ScratchpadChildren).Select(w => (string)w["name"]);
+                                next = Enumerable.Range(1, 10).Select(n => Prefix(monitor) + n).Except(used).FirstOrDefault();
+                            }
+                            if (next != null) Request(socket, token, "command focus --workspace " + next);
+                            return;
+                        }
+                        if (attempt == 0)
+                        {
+                            if (!requested.SetEquals(remaining.Select(w => (string)w["id"]))) return;
+                            foreach (var window in requested)
+                                Request(socket, token, "command --id " + Guid.Parse(window) + " close");
+                        }
+                        // Leave slow apps and save prompts alone.
+                        Thread.Sleep(100);
+                    }
+                });
+                return 0;
+            }
+            catch (Exception error) { return LogScratchpadError(error); }
+        }
+    }
+
+    // All multi-step changes share this lock across the host and shortcut processes.
+    private static void WithWorkspaceLock(Action action)
+    {
+        using (var guard = new Mutex(false, @"Local\ZebarWorkspaceReorder"))
+        {
+            try
+            {
+                if (!guard.WaitOne(1500)) throw new InvalidOperationException("Workspace update timed out.");
+            }
+            catch (AbandonedMutexException) { } // Ownership passed to this thread.
+            try { action(); }
+            finally { guard.ReleaseMutex(); }
+        }
+    }
+
+    private static IEnumerable<Dictionary<string, object>> NumberedWorkspaces(
+        Dictionary<string, object> monitor)
+    {
+        var prefix = Prefix(monitor);
+        return ScratchpadChildren(monitor)
+            .Where(w => IsLocal((string)w["name"]) && ((string)w["name"]).StartsWith(prefix))
+            .OrderBy(w => int.Parse(((string)w["name"]).Substring(1)));
+    }
+
+    private static void CompactWorkspaces(ClientWebSocket socket, CancellationToken token,
+        Dictionary<string, object>[] monitors)
+    {
+        // Most events need no commands. Only re-query if we observed a gap,
+        // since a drag or monitor transfer may have been mid-rename.
+        if (!monitors.Any(m => NumberedWorkspaces(m)
+            .Where((w, i) => !Equals(w["name"], Prefix(m) + (i + 1))).Any())) return;
+
+        WithWorkspaceLock(() =>
+        {
+            var latest = ScratchpadMonitors(socket, token);
+            foreach (var monitor in latest)
+            {
+                var slot = 1;
+                foreach (var workspace in NumberedWorkspaces(monitor))
+                {
+                    // Ascending order guarantees each destination was vacated first.
+                    var next = Prefix(monitor) + slot++;
+                    if (Equals(workspace["name"], next)) continue;
+                    Request(socket, token, "command --id " + Guid.Parse((string)workspace["id"]) +
+                        " update-workspace-config --name " + next);
+                }
+            }
+        });
+    }
+
+    // Rotate names only. Moving windows individually would flatten nested splits.
+    private static void ReorderWorkspace(ClientWebSocket socket, CancellationToken token,
+        int from, int to, Guid source)
+    {
+        var data = (Dictionary<string, object>)Request(socket, token, "query workspaces")["data"];
+        var ids = ((object[])data["workspaces"]).Cast<Dictionary<string, object>>()
+            .ToDictionary(w => (string)w["name"], w => Guid.Parse((string)w["id"]));
+        var original = ids.FirstOrDefault(pair => pair.Value == source).Key;
+        if (!IsLocal(original) || original.Substring(1) != from.ToString())
+            throw new InvalidOperationException("Dragged workspace changed.");
+
+        var prefix = original.Substring(0, 1);
+        Guid current;
+        var undo = new Stack<string>();
+        Action<Guid, string, string> rename = (id, previous, next) =>
+        {
+            var command = "command --id " + id + " update-workspace-config --name ";
+            Request(socket, token, command + next);
+            undo.Push(command + previous);
+        };
+        var temporary = "reorder-" + source.ToString("N");
+        try
+        {
+            rename(source, original, temporary);
+            var step = Math.Sign(to - from);
+            for (int slot = from; slot != to; slot += step)
+            {
+                var neighbor = prefix + (slot + step);
+                // Unopened numbers are empty slots, with no workspace to rename.
+                if (ids.TryGetValue(neighbor, out current))
+                    rename(current, neighbor, prefix + slot);
+            }
+            rename(source, temporary, prefix + to);
+        }
+        catch
+        {
+            while (undo.Count > 0) Request(socket, token, undo.Pop());
+            throw;
+        }
     }
 
     private static void HandleWorkspaceWindows(ClientWebSocket socket, CancellationToken token, string destination)
@@ -346,7 +670,6 @@ internal static partial class CycleWindows
             return special == null ? 0 : OpenRecentSpecialWorkspace(special);
         }
         catch (Exception error) { return LogScratchpadError(error); }
-        finally { ReassertHeldAlt(); }
     }
 
     private static string FocusRecentOnMonitor(ClientWebSocket socket, CancellationToken token,
