@@ -911,8 +911,7 @@ internal static partial class CycleWindows
                 var name = (string)workspace["name"];
                 if (!useSpecialOverlay && IsSpecialWorkspace(name)) continue;
                 if (showOverlay && IsSpecialWorkspace(name)) return name;
-                // Workspace focus redraws both workspaces, updating their native visibility.
-                Request(socket, token, "command focus --workspace " + name);
+                FocusWithFrame(socket, token, monitor, name);
                 break;
             }
             return null;

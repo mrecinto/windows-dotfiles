@@ -227,12 +227,34 @@ internal static class WatchVirtualDesktop
     [DllImport("user32.dll")]
     private static extern bool PostMessage(IntPtr window, int message, IntPtr key, IntPtr side);
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessageTimeout(IntPtr window, int message, IntPtr key,
+        IntPtr side, uint flags, uint timeout, out IntPtr result);
+
     private static void ReadFocusRequests()
     {
         string line;
         while ((line = Console.In.ReadLine()) != null)
         {
             var fields = line.Split(' ');
+            if (fields.Length == 2 && fields[0] == "number")
+            {
+                var name = fields[1];
+                int slot;
+                if (name.Length < 2 || (name[0] != 'L' && name[0] != 'R') ||
+                    !int.TryParse(name.Substring(1), out slot) || slot < 0 || slot > 10 ||
+                    name.Substring(1) != slot.ToString()) continue;
+                var host = FindWindow(null, WorkspaceProtocol.HotkeysWindowTitle);
+                IntPtr accepted;
+                if (host == IntPtr.Zero || SendMessageTimeout(host, WorkspaceProtocol.FocusWorkspaceMessage,
+                    new IntPtr(slot), new IntPtr(name[0]), 2, 100, out accepted) == IntPtr.Zero ||
+                    accepted == IntPtr.Zero)
+                {
+                    Console.WriteLine("fallback " + line);
+                    Console.Out.Flush();
+                }
+                continue;
+            }
             // Reuse the widget's pipe for tab clicks. Never forward arbitrary commands.
             if (fields.Length == 2 && fields[1].Length == 1)
             {

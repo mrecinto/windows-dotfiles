@@ -29,3 +29,9 @@ A left mouse press on a special tab or its toggle acts immediately. Dragging awa
 
 
 Use `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\tests\probe.ps1 -Backdrop` to time desktop snapshot preparation, offscreen painting and compositor synchronization. This optional test captures the primary display in memory, saves no images and does not switch workspaces. The timings exclude Zebar dispatch, GlazeWM switching and physical display latency.
+
+## Workspace flicker
+
+For populated numbered workspaces, the resident host briefly mirrors visible outgoing windows using Windows DWM thumbnails. It releases them after the incoming windows are visible and uncloaked. The visibility check gives up after 64 ms, then synchronizes with the compositor. Empty destinations, active mouse drags, fullscreen apps and existing special backdrops bypass the mirror. Leaving an overlay uses the existing backdrop until the destination is ready.
+
+Run `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\tests\probe.ps1 -Frame` to briefly display a small blue tile and verify that its preview remains visible while Windows cloaks the original. The test checks the tile's center pixel and does not switch workspaces.

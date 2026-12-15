@@ -94,6 +94,8 @@ const plus = get('new-workspace');
 let desktopWatcher;
 let activation = 0;
 function launchWorkspaceHelper(action, value) {
+  if (action === 'number')
+    return providers.outputMap.glazewm?.runCommand(`focus --workspace ${value}`);
   const option = action === 'new' ? '--new-workspace' : '--special';
   return providers.outputMap.glazewm?.runCommand(`${cycleCommand} ${option} ${value}`);
 }
@@ -130,7 +132,14 @@ async function activateWorkspace(name) {
   const request = ++activation;
   const wm = providers.outputMap.glazewm;
   if (!wm) return;
-  if (!special.includes(name)) return wm.runCommand(`focus --workspace ${workspaceName(name)}`);
+  if (!special.includes(name)) {
+    const key = workspaceName(name);
+    const destination = wm.allWorkspaces.find(w => w.name === key);
+    // No transition is needed when focusing a visible tab or creating a slot.
+    if (!destination || destination.isDisplayed || specialDisplayed)
+      return wm.runCommand(`focus --workspace ${key}`);
+    return sendWorkspaceRequest('number', key);
+  }
 
   const monitor = wm.currentMonitor;
   if (monitor && monitor.id !== wm.focusedMonitor?.id) {
@@ -653,7 +662,8 @@ async function followVirtualDesktop() {
   watcher.onStdout(line => {
     const [event, action, value] = line.trim().split(' ');
     if (event === 'fallback' && ((action === 'special' && special.includes(value)) ||
-        (action === 'new' && ['L', 'R'].includes(value)))) {
+        (action === 'new' && ['L', 'R'].includes(value)) ||
+        (action === 'number' && /^[LR](?:[0-9]|10)$/.test(value)))) {
       void launchWorkspaceHelper(action, value);
     }
   });

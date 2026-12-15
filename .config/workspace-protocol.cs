@@ -8,6 +8,7 @@ internal static class WorkspaceProtocol
     public const string HotkeysWindowTitle = "GlazeWM Scratchpad Hotkeys";
     public const string SpecialWorkspaces = "WASDIO";
     public const int HotkeyMessage = 0x0312;
+    public const int FocusWorkspaceMessage = 0x8057;
     public const int NewWorkspaceMessage = 0x8056;
     public const string SpecialSignal = @"Local\ZebarSpecialWorkspace-";
 

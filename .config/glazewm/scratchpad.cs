@@ -317,8 +317,14 @@ internal static partial class CycleWindows
         private readonly IntPtr hook;
         private volatile bool workspaceInputEnabled;
         private readonly HashSet<int> capturedKeys = new HashSet<int>();
-        private readonly System.Collections.Concurrent.BlockingCollection<int> switches =
-            new System.Collections.Concurrent.BlockingCollection<int>(32);
+        private readonly System.Collections.Concurrent.BlockingCollection<SwitchRequest> switches =
+            new System.Collections.Concurrent.BlockingCollection<SwitchRequest>(32);
+
+        private struct SwitchRequest
+        {
+            public int Slot;
+            public string Side; // Keyboard shortcuts use the focused monitor.
+        }
 
         // The keyboard hook must never wait on IPC. Keep rapid Alt presses in order.
         public void ProcessSwitches(CancellationToken token)
@@ -326,9 +332,9 @@ internal static partial class CycleWindows
             using (var session = new CommandSession())
             try
             {
-                foreach (var slot in switches.GetConsumingEnumerable(token))
+                foreach (var request in switches.GetConsumingEnumerable(token))
                 {
-                    if (!workspaceInputEnabled) continue;
+                    var slot = request.Slot;
                     try
                     {
                         lock (recentWorkspaceLock)
@@ -342,9 +348,10 @@ internal static partial class CycleWindows
                                     special = FocusRecentOnMonitor(socket, timeout, true);
                                 else
                                 {
-                                    var monitor = ScratchpadMonitors(socket, timeout)
-                                        .Single(m => Equals(m["hasFocus"], true));
-                                    Request(socket, timeout, "command focus --workspace " + Prefix(monitor) + slot);
+                                    var monitor = ScratchpadMonitors(socket, timeout).FirstOrDefault(m =>
+                                        request.Side == null ? Equals(m["hasFocus"], true) : Prefix(m) == request.Side);
+                                    if (monitor != null)
+                                        FocusWithFrame(socket, timeout, monitor, Prefix(monitor) + slot);
                                 }
                             });
                             if (special != null) OpenRecentSpecialWorkspace(special);
@@ -397,7 +404,7 @@ internal static partial class CycleWindows
                 if (workspaceInputEnabled && (flags & (altDown | keyUp)) == altDown &&
                     GetAsyncKeyState(0x10) >= 0 && GetAsyncKeyState(0x11) >= 0 &&
                     GetAsyncKeyState(0x5B) >= 0 && GetAsyncKeyState(0x5C) >= 0 &&
-                    switches.TryAdd(slot.Value))
+                    switches.TryAdd(new SwitchRequest { Slot = slot.Value }))
                 {
                     capturedKeys.Add(vk);
                     return new IntPtr(1);
@@ -591,6 +598,16 @@ internal static partial class CycleWindows
 
         protected override void WndProc(ref Message message)
         {
+            if (message.Msg == WorkspaceProtocol.FocusWorkspaceMessage)
+            {
+                if (!workspaceInputEnabled) return;
+                int slot = message.WParam.ToInt32();
+                string side = ((char)message.LParam.ToInt32()).ToString();
+                if (slot >= 0 && slot <= SlotCount && (side == "L" || side == "R") &&
+                    switches.TryAdd(new SwitchRequest { Slot = slot, Side = side }))
+                    message.Result = new IntPtr(1);
+                return;
+            }
             if (message.Msg == WorkspaceProtocol.HotkeyMessage || message.Msg == WorkspaceProtocol.NewWorkspaceMessage)
             {
                 var name = ((char)message.WParam.ToInt32()).ToString();
@@ -938,6 +955,7 @@ internal static partial class CycleWindows
         var previous = ScratchpadChildren(monitor).FirstOrDefault(w => Equals(w["id"], originId));
         if (previous != null) origin = (string)previous["name"];
         Request(socket, token, "command focus --workspace " + origin);
+        WaitForDestination(previous ?? WorkspaceOnMonitor(monitor, origin));
         if (otherWorkspace != null)
             Request(socket, token, "command focus --workspace " + (string)otherWorkspace["name"]);
     }
@@ -960,16 +978,22 @@ internal static partial class CycleWindows
             {
                 var observedRevision = revision();
                 var name = activeWorkspace();
-                Dictionary<string, object> workspace = null;
+                Dictionary<string, object> workspace = null, replacement = null;
                 var windows = new List<Dictionary<string, object>>();
                 session.Run(token, (socket, queryToken) =>
                 {
                     var monitor = ScratchpadMonitors(socket, queryToken)
                         .FirstOrDefault(item => Equals(item["deviceName"], display));
                     if (monitor != null) workspace = WorkspaceOnMonitor(monitor, name);
-                    if (workspace == null || !Equals(workspace["isDisplayed"], true)) return;
+                    if (workspace == null || !Equals(workspace["isDisplayed"], true))
+                    {
+                        if (monitor != null) replacement = ScratchpadChildren(monitor)
+                            .FirstOrDefault(w => Equals(w["isDisplayed"], true));
+                        return;
+                    }
                     CollectWindows(workspace, windows, false);
                 });
+                if (replacement != null) WaitForDestination(replacement);
                 backdrop.BeginInvoke(new Action(() =>
                 {
                     // A newer switch may have completed while this query was in flight.
@@ -1117,6 +1141,139 @@ internal static partial class CycleWindows
             if (dc != IntPtr.Zero) DeleteDC(dc);
             if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
             dc = bitmap = previous = IntPtr.Zero;
+        }
+    }
+
+    // A completed focus command doesn't mean the corresponding HWNDs have
+    // been uncloaked yet. Never wait indefinitely for a closed or hung window.
+    private static IntPtr[] WorkspaceHandles(Dictionary<string, object> workspace)
+    {
+        var windows = new List<Dictionary<string, object>>();
+        if (workspace != null) CollectWindows(workspace, windows, false);
+        return windows.Select(w => new IntPtr(Convert.ToInt64(w["handle"]))).ToArray();
+    }
+
+    private static bool Presented(IntPtr window)
+    {
+        int cloaked;
+        return IsWindowVisible(window) && !IsIconic(window) &&
+            GetDwmWindowValue(window, 14, out cloaked, sizeof(int)) == 0 && cloaked == 0;
+    }
+
+    private static void WaitForDestination(Dictionary<string, object> workspace)
+    {
+        var handles = WorkspaceHandles(workspace);
+        if (handles.Length == 0) return;
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        const int readinessTimeoutMs = 64;
+        while (!handles.All(Presented) && elapsed.ElapsedMilliseconds < readinessTimeoutMs) Thread.Sleep(1);
+        DwmFlush();
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ThumbnailProperties
+    {
+        public uint Flags;
+        public Rect Destination, Source;
+        public byte Opacity;
+        public int Visible, ClientOnly;
+    }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmRegisterThumbnail(IntPtr destination, IntPtr source, out IntPtr thumbnail);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmUpdateThumbnailProperties(IntPtr thumbnail, ref ThumbnailProperties properties);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmUnregisterThumbnail(IntPtr thumbnail);
+
+    // Mirror just the outgoing windows at their original locations. Keep
+    // desktop gaps transparent and leave the topmost Zebar strip alone.
+    private sealed class SwitchFrame : NativeWindow, IDisposable
+    {
+        private readonly List<IntPtr> previews = new List<IntPtr>();
+
+        public SwitchFrame(Rectangle bounds, IntPtr[] sources)
+        {
+            const int popup = unchecked((int)0x80000000);
+            const int noSurface = 0x200000, transparent = 0x20, tool = 0x80, noActivate = 0x08000000;
+            try
+            {
+                CreateHandle(new CreateParams { Style = popup, ExStyle = noSurface | transparent | tool | noActivate,
+                    X = bounds.X, Y = bounds.Y, Width = bounds.Width, Height = bounds.Height });
+                var ordered = new List<IntPtr>();
+                EnumWindows((window, state) =>
+                {
+                    if (sources.Contains(window) && Presented(window)) ordered.Add(window);
+                    return ordered.Count != sources.Length;
+                }, IntPtr.Zero);
+                ordered.Reverse();
+                foreach (var window in ordered)
+                {
+                    Rect frame;
+                    IntPtr preview;
+                    if (GetDwmWindowRect(window, 9, out frame, Marshal.SizeOf(typeof(Rect))) != 0 ||
+                        DwmRegisterThumbnail(Handle, window, out preview) != 0) continue;
+                    const uint destinationRect = 1, visible = 8;
+                    var properties = new ThumbnailProperties {
+                        Flags = destinationRect | visible, Visible = 1,
+                        Destination = new Rect { Left = frame.Left - bounds.X, Top = frame.Top - bounds.Y,
+                            Right = frame.Right - bounds.X, Bottom = frame.Bottom - bounds.Y }
+                    };
+                    if (DwmUpdateThumbnailProperties(preview, ref properties) == 0) previews.Add(preview);
+                    else DwmUnregisterThumbnail(preview);
+                }
+                if (previews.Count == 0) return;
+                const uint show = 0x40, keepSizeAndPosition = 3, withoutFocus = 16;
+                SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, show | keepSizeAndPosition | withoutFocus);
+            }
+            catch { Dispose(); throw; }
+        }
+
+        protected override void WndProc(ref Message message)
+        {
+            if (message.Msg == 0x84) { message.Result = new IntPtr(-1); return; } // HTTRANSPARENT
+            base.WndProc(ref message);
+        }
+
+        public void Dispose()
+        {
+            foreach (var preview in previews) DwmUnregisterThumbnail(preview);
+            previews.Clear();
+            if (Handle != IntPtr.Zero) DestroyHandle();
+        }
+    }
+
+    private static void FocusWithFrame(ClientWebSocket socket, CancellationToken token,
+        Dictionary<string, object> monitor, string name)
+    {
+        var destination = WorkspaceOnMonitor(monitor, name);
+        var current = ScratchpadChildren(monitor).FirstOrDefault(w => Equals(w["isDisplayed"], true));
+        SwitchFrame frame = null;
+        var sources = WorkspaceHandles(current);
+        if (current != destination && WorkspaceHandles(destination).Length != 0 &&
+            sources.Any(Presented) && !ScratchpadHotkeys.MouseButtonHeld())
+        {
+            var display = new IntPtr(Convert.ToInt64(monitor["handle"]));
+            var rect = DisplayBounds(monitor);
+            var overlay = FindWindow(null, WorkspaceProtocol.BackdropTitle);
+            if ((overlay == IntPtr.Zero || MonitorFromWindow(overlay, 0) != display) &&
+                FindFullscreenWindow(display, rect) == IntPtr.Zero)
+            {
+                try
+                {
+                    var bounds = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+                    frame = new SwitchFrame(bounds, sources);
+                }
+                catch (System.ComponentModel.Win32Exception error) { LogScratchpadError(error); }
+                catch (InvalidOperationException error) { LogScratchpadError(error); }
+            }
+        }
+        using (frame)
+        {
+            Request(socket, token, "command focus --workspace " + name);
+            if (frame != null && IsWindowVisible(frame.Handle)) WaitForDestination(destination);
         }
     }
 
