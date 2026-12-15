@@ -24,26 +24,26 @@
         "shellCommands": [
           {
             "program": "powershell.exe",
-            "argsRegex": "^-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File C:\\\\Users\\\\Matthew\\\\Personal\\\\dotfiles\\\\\\.config\\\\zebar\\\\theme\\.ps1(?: -Toggle)?$"
+            "argsRegex": "^-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File @ZEBAR@\\\\theme\\.ps1(?: -Toggle)?$"
           },
           {
             "program": "powershell.exe",
-            "argsRegex": "^-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File C:\\\\Users\\\\Matthew\\\\Personal\\\\dotfiles\\\\\\.config\\\\zebar\\\\wallpaper\\.ps1$"
+            "argsRegex": "^-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File @ZEBAR@\\\\wallpaper\\.ps1$"
           },
           {
-            "program": "C:\\Users\\Matthew\\Personal\\dotfiles\\.config\\zebar\\watch-virtual-desktop.exe",
+            "program": "desktop",
             "argsRegex": "^$"
           },
           {
-            "program": "C:\\Users\\Matthew\\Personal\\dotfiles\\.config\\zebar\\hide-bar.exe",
+            "program": "hide",
             "argsRegex": "^(?:--watch -?[0-9]+ -?[0-9]+|--icons(?: [0-9]+)+)$"
           },
           {
-            "program": "C:\\Program Files\\glzr.io\\GlazeWM\\cli\\glazewm.exe",
+            "program": "cli",
             "argsRegex": "^command --id [0-9a-fA-F-]{36} (?:move --workspace (?:[LR](?:[0-9]|10)|[WASDIO])|set-floating --centered|set-tiling)$"
           },
           {
-            "program": "C:\\Users\\Matthew\\Personal\\dotfiles\\.config\\glazewm\\cycle-windows.exe",
+            "program": "cycle",
             "argsRegex": "^(?:--transfer|--reorder (?:[0-9]|10) (?:[0-9]|10)) [0-9a-fA-F-]{36}$"
           }
         ]

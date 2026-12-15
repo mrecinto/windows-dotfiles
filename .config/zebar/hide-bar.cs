@@ -1,4 +1,4 @@
-// Build with .NET Framework csc.exe /target:winexe hide-bar.cs.
+// Build with build-wm.ps1 from the repository root.
 using System;
 using System.Diagnostics;
 using System.Drawing;
@@ -9,7 +9,6 @@ using System.Threading;
 
 internal static class HideBar
 {
-    private const string BarTitle = "Zebar - wallpaper-bar / bar";
     private const uint AddAppBar = 0;
     private const uint RemoveAppBar = 1;
     private const uint QueryAppBarPosition = 2;
@@ -96,7 +95,7 @@ internal static class HideBar
             var bar = FindBar(point);
             if (bar == IntPtr.Zero) return;
             EventWaitHandle toggle;
-            if (!EventWaitHandle.TryOpenExisting(EventName(bar), out toggle)) return;
+            if (!EventWaitHandle.TryOpenExisting(WorkspaceProtocol.AutoHide(bar), out toggle)) return;
             using (toggle) toggle.Set();
         }
         else if (args.Length > 1 && args[0] == "--icons")
@@ -107,11 +106,6 @@ internal static class HideBar
             var bar = FindBar(point);
             if (bar != IntPtr.Zero) Watch(bar);
         }
-    }
-
-    private static string EventName(IntPtr bar)
-    {
-        return "Local\\ZebarAutoHide-" + bar.ToInt64();
     }
 
     [DllImport("user32.dll")]
@@ -140,12 +134,13 @@ internal static class HideBar
         uint processId;
         GetWindowThreadProcessId(bar, out processId);
         bool created;
-        using (var toggle = new EventWaitHandle(false, EventResetMode.AutoReset, EventName(bar), out created))
+        using (var toggle = new EventWaitHandle(false, EventResetMode.AutoReset, WorkspaceProtocol.AutoHide(bar), out created))
         {
             if (!created) return;
             AlignDockedBar(bar);
             var eventThread = new Thread(() => WatchWindowEvents(bar)) { IsBackground = true };
             eventThread.Start();
+            new Thread(WatchAppearance) { IsBackground = true }.Start();
             // Recheck once after the shell finishes docking both monitors.
             int startupTicks = 4;
             while (IsOwnedBy(bar, processId))
@@ -290,6 +285,42 @@ internal static class HideBar
         timer.Start();
     }
 
+    // Keep idle refreshes in the existing watcher. Only start Matugen on a change.
+    private static string AppearanceStamp(out string theme)
+    {
+        const string user = @"HKEY_CURRENT_USER\";
+        theme = Convert.ToInt32(Microsoft.Win32.Registry.GetValue(
+            user + @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "AppsUseLightTheme", 1)) == 0 ? "dark" : "light";
+        var path = Microsoft.Win32.Registry.GetValue(user + @"Control Panel\Desktop", "WallPaper", "") as string;
+        if (!File.Exists(path))
+            path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                @"Microsoft\Windows\Themes\TranscodedWallpaper");
+        var image = new FileInfo(path);
+        return image.Exists ? path + "|" + image.LastWriteTimeUtc.Ticks + "|" + image.Length : "";
+    }
+
+    private static void WatchAppearance()
+    {
+        string previous = null, previousTheme = null;
+        while (true)
+        {
+            try
+            {
+                string theme;
+                var stamp = AppearanceStamp(out theme);
+                if (previous != null && stamp != previous) Notify("wallpaper");
+                if (previousTheme != null && theme != previousTheme) Notify("theme " + theme);
+                previous = stamp;
+                previousTheme = theme;
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (ArgumentException) { }
+            Thread.Sleep(5000);
+        }
+    }
+
     private static void WatchWindowEvents(IntPtr bar)
     {
         const uint captureStart = 8, captureEnd = 9, moveStart = 10, moveEnd = 11;
@@ -403,7 +434,7 @@ internal static class HideBar
         };
         if (SHAppBarMessage(RemoveAppBar, ref data) == UIntPtr.Zero) return;
 
-        var workspaceSignal = @"Local\ZebarSpecialWorkspace-" + monitor.ToInt64();
+        var workspaceSignal = WorkspaceProtocol.SpecialSignal + monitor.ToInt64();
         var temporarilyRevealed = SpecialWorkspaceDisplayed(workspaceSignal);
         var revealed = temporarilyRevealed;
         var clipped = false;
@@ -429,7 +460,7 @@ internal static class HideBar
 
         // The fullscreen watcher leaves visibility to this loop while auto-hide is active.
         var active = new EventWaitHandle(false, EventResetMode.ManualReset,
-            EventName(bar) + "-Active");
+            WorkspaceProtocol.Active(bar));
         try
         {
             active.Set();
@@ -533,7 +564,7 @@ internal static class HideBar
         EnumWindows((window, data) =>
         {
             if (MonitorFromWindow(window, 0) != monitor ||
-                GetWindowText(window, title, title.Capacity) == 0 || title.ToString() != BarTitle)
+                GetWindowText(window, title, title.Capacity) == 0 || title.ToString() != WorkspaceProtocol.BarTitle)
                 return true;
 
             uint processId;

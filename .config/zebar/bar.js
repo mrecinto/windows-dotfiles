@@ -1,5 +1,7 @@
 import * as zebar from 'https://esm.sh/zebar@3.3.1?bundle';
 
+import { paths } from './paths.js';
+
 const get = id => document.getElementById(id);
 const automaticSlots = Array.from({ length: 10 }, (_, index) => String(index + 1));
 const numbered = ['0', ...automaticSlots];
@@ -20,14 +22,14 @@ let specialPinned = false;
 let specialDisplayed = null;
 
 // A displayed special workspace overrides the menu without changing the pin.
-function showSpecial(preview = false) {
+function showSpecial(preview = false, refresh = true) {
   window.clearTimeout(specialTimer);
   const show = Boolean(specialDisplayed) || specialPinned || preview;
   specialToggle.setAttribute('aria-expanded', String(show));
   specialMenu.inert = !show;
   const changed = specialMenu.hidden === show;
   specialMenu.hidden = !show;
-  if (changed) queueMicrotask(render);
+  if (changed && refresh) scheduleRender();
 }
 
 function setSpecialDisplayed(displayed) {
@@ -35,7 +37,7 @@ function setSpecialDisplayed(displayed) {
   specialDisplayed = displayed;
   specialToggle.title = displayed ? `Exit workspace ${displayed}` : 'Special workspaces';
   specialToggle.setAttribute('aria-label', specialToggle.title);
-  showSpecial();
+  showSpecial(false, false);
 }
 
 specialGroup.addEventListener('pointerenter', event => {
@@ -54,23 +56,40 @@ specialToggle.addEventListener('click', () => {
   showSpecial();
 });
 
-// Match the hardware IDs used by the GlazeWM helpers.
+// Match the bound workspace prefix used by the resident host.
 function side() {
-  const monitor = providers.outputMap.glazewm?.currentMonitor;
-  return monitor?.hardwareId === 'BNQ78E7' || (!monitor?.hardwareId && monitor?.x > 0) ? 'R' : 'L';
+  const wm = providers.outputMap.glazewm;
+  const monitor = wm?.currentMonitor;
+  const local = wm?.allWorkspaces.find(w => w.parentId === monitor?.id && /^[LR](?:\d|10)$/.test(w.name));
+  return local?.name[0] ?? (monitor?.x > 0 ? 'R' : 'L');
 }
 
-function workspaceName(label) {
-  return numbered.includes(label) ? side() + label : label;
+function workspaceName(label, prefix = side()) {
+  return numbered.includes(label) ? prefix + label : label;
 }
 
+const cycleCommand = `shell-exec "${paths.cycle.replaceAll('\\', '/')}"`;
 const plus = get('new-workspace');
 
-plus.addEventListener('click', () => {
-  providers.outputMap.glazewm?.runCommand(
-    `shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --new-workspace ${side()}`,
-  );
-});
+let desktopWatcher;
+function launchWorkspaceHelper(action, value) {
+  const option = action === 'new' ? '--new-workspace' : '--special';
+  return providers.outputMap.glazewm?.runCommand(`${cycleCommand} ${option} ${value}`);
+}
+
+async function sendWorkspaceRequest(action, value) {
+  if (desktopWatcher) {
+    try {
+      await desktopWatcher.write(`${action} ${value}\n`);
+      return;
+    } catch (error) {
+      console.warn('Workspace watcher:', error);
+    }
+  }
+  return launchWorkspaceHelper(action, value);
+}
+
+plus.addEventListener('click', () => sendWorkspaceRequest('new', side()));
 
 document.addEventListener('keydown', event => {
   if (!specialDisplayed && event.key === 'Escape' && (!specialMenu.hidden || specialGroup.matches(':hover'))) {
@@ -92,9 +111,7 @@ async function activateWorkspace(name) {
   // Repeating the active letter returns to its origin on the focused monitor.
   if (name === specialDisplayed && wm.currentMonitor?.id !== wm.focusedMonitor?.id)
     await wm.runCommand(focus);
-  return wm.runCommand(
-    `shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --special ${name}`,
-  );
+  return sendWorkspaceRequest('special', name);
 }
 
 function makeButton(name, parent, label = name) {
@@ -127,7 +144,7 @@ function enableMiddleClose(button) {
     pressedId = undefined;
     if (!id || id !== button.dataset.workspaceId) return;
     providers.outputMap.glazewm?.runCommand(
-      `shell-exec C:/Users/Matthew/Personal/dotfiles/.config/glazewm/cycle-windows.exe --close-workspace ${id}`,
+      `${cycleCommand} --close-workspace ${id}`,
     );
   });
 }
@@ -152,7 +169,8 @@ strip.addEventListener('pointerdown', event => {
   const tabs = names.map(name => buttons.get(name));
   const from = tabs.indexOf(event.target);
   if (from < 0) return;
-  const workspace = providers.outputMap.glazewm?.allWorkspaces.find(w => w.name === workspaceName(names[from]));
+  const key = workspaceName(names[from]);
+  const workspace = providers.outputMap.glazewm?.allWorkspaces.find(w => w.name === key);
   if (!workspace) return;
   event.target.setPointerCapture(event.pointerId);
   reorder = {
@@ -206,7 +224,7 @@ async function finishOrder(commit, transfer = false) {
   savingOrder = true;
   try {
     const result = await zebar.shellExec(
-      'C:\\Users\\Matthew\\Personal\\dotfiles\\.config\\glazewm\\cycle-windows.exe',
+      paths.cycle,
       transfer ? ['--transfer', id] : ['--reorder', names[from], names[to], id],
     );
     if (result.code) throw new Error(result.stderr || 'Workspace reorder failed');
@@ -252,7 +270,7 @@ function requestAttention(handle) {
     const app = findWindow(workspace, handle);
     if (!app) continue;
     pendingAttention.add(app.id);
-    render();
+    scheduleRender();
     return;
   }
 }
@@ -312,7 +330,7 @@ async function loadIcons(handles) {
   for (const handle of missing) iconCache.set(handle, null);
   try {
     const { stdout, stderr } = await zebar.shellExec(
-      'C:\\Users\\Matthew\\Personal\\dotfiles\\.config\\zebar\\hide-bar.exe',
+      paths.hide,
       ['--icons', ...missing.map(String)],
     );
     if (stderr) console.warn('Workspace icons:', stderr);
@@ -320,7 +338,7 @@ async function loadIcons(handles) {
       const [handle, png] = line.trim().split(' ');
       if (png && iconCache.has(handle)) iconCache.set(handle, png);
     }
-    render();
+    scheduleRender();
   } catch (error) {
     console.warn('Workspace icons:', error);
   }
@@ -405,6 +423,8 @@ barResize.observe(rightPanel);
 
 function status(id, label, text, warn = false) {
   const element = get(id);
+  if (element.title === label && element.textContent === text && element.hidden === !text &&
+      element.classList.contains(id === 'network' ? 'offline' : 'low') === warn) return;
   element.hidden = !text;
   element.textContent = text;
   element.title = label;
@@ -426,10 +446,11 @@ function render() {
       return workspace?.isDisplayed && workspace.parentId === glazewm.currentMonitor?.id;
     });
     setSpecialDisplayed(activeSpecial ?? null);
+    const prefix = side();
     for (const [name, button] of buttons) {
-      const key = workspaceName(name);
+      const key = workspaceName(name, prefix);
       const workspace = workspaces.get(key);
-      button.dataset.workspaceId = workspace?.id ?? '';
+      if (button.dataset.workspaceId !== (workspace?.id ?? '')) button.dataset.workspaceId = workspace?.id ?? '';
       const windows = workspace ? workspaceApps(workspace) : [];
       const apps = new Map();
       for (const app of windows) {
@@ -445,11 +466,13 @@ function render() {
       button.classList.toggle('focused', Boolean(workspace?.hasFocus));
       button.classList.toggle('displayed', Boolean(workspace?.isDisplayed));
       button.classList.toggle('occupied', windows.length > 0);
-      button.setAttribute('aria-pressed', String(Boolean(workspace?.hasFocus)));
-      button.title = [...apps.keys()].map(app => {
+      const pressed = String(Boolean(workspace?.hasFocus));
+      if (button.getAttribute('aria-pressed') !== pressed) button.setAttribute('aria-pressed', pressed);
+      const tooltip = [...apps.keys()].map(app => {
         const badge = badges.get(app);
         return badge ? app + (badge === '•' ? ' (needs attention)' : ' (' + badge + ')') : app;
       }).join(', ') || 'Empty';
+      if (button.title !== tooltip) button.title = tooltip;
       // Keep special icons cached between menu openings.
       if (!hidden) updateIcons(button, apps, liveHandles, badges);
       if (specialMenu.hidden && special.includes(name)) {
@@ -472,8 +495,8 @@ function render() {
     const window = glazewm.currentMonitor?.id === glazewm.focusedMonitor?.id
       ? glazewm.focusedContainer : null;
     const title = window?.type === 'window' ? [window.title, window.processName].filter(Boolean).join(' — ') : '';
-    get('focused-window').textContent = title;
-    get('focused-window').title = title;
+    const focused = get('focused-window');
+    if (focused.textContent !== title) focused.textContent = focused.title = title;
   }
   if (battery) {
     const charge = Math.round(battery.chargePercent);
@@ -500,32 +523,35 @@ const timeFormat = new Intl.DateTimeFormat('en-US', { hour: '2-digit', minute: '
 function updateClock() {
   const now = new Date();
   const clock = get('clock');
+  window.setTimeout(updateClock, 60000 - now.getTime() % 60000);
   clock.dateTime = now.toISOString();
   clock.textContent = `${dateFormat.format(now).replace(',', '')}  ${timeFormat.format(now)}`;
 }
 
 const paletteKeys = ['background', 'on_background', 'primary', 'on_primary', 'surface_variant', 'surface_tint', 'error'];
-const script = 'C:\\Users\\Matthew\\Personal\\dotfiles\\.config\\zebar\\wallpaper.ps1';
-const themeScript = script.replace(/wallpaper\.ps1$/, 'theme.ps1');
 const themeToggle = get('theme-toggle');
 let themeRequestPending = false;
+
+function displayTheme(mode) {
+  const dark = mode === 'dark';
+  const label = dark ? 'Switch Windows to light mode' : 'Switch Windows to dark mode';
+  themeToggle.textContent = dark ? '☀' : '☾';
+  themeToggle.title = label;
+  themeToggle.setAttribute('aria-label', label);
+  themeToggle.disabled = false;
+}
 
 async function updateTheme(toggle = false) {
   if (themeRequestPending) return;
   themeRequestPending = true;
   if (toggle) themeToggle.disabled = true;
   try {
-    const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File', themeScript];
+    const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File', paths.theme];
     if (toggle) args.push('-Toggle');
     const { stdout, stderr } = await zebar.shellExec('powershell.exe', args);
     const mode = stdout.trim();
     if (mode !== 'light' && mode !== 'dark') throw new Error(stderr.trim() || 'Unknown Windows theme');
-    const dark = mode === 'dark';
-    const label = dark ? 'Switch Windows to light mode' : 'Switch Windows to dark mode';
-    themeToggle.textContent = dark ? '☀' : '☾';
-    themeToggle.title = label;
-    themeToggle.setAttribute('aria-label', label);
-    themeToggle.disabled = false;
+    displayTheme(mode);
   } catch (error) {
     themeToggle.title = 'Could not read or change the Windows theme';
     if (toggle) themeToggle.disabled = false;
@@ -536,15 +562,23 @@ async function updateTheme(toggle = false) {
 }
 
 themeToggle.addEventListener('click', () => void updateTheme(true));
-void updateTheme();
-window.setInterval(updateTheme, 10000);
 
 let latestPalette = '';
+let paletteTimer;
+let loadingPalette = false;
+let paletteChanged = false;
 
 async function updatePalette() {
+  window.clearTimeout(paletteTimer);
+  if (loadingPalette) {
+    paletteChanged = true;
+    return;
+  }
+  loadingPalette = true;
+  paletteChanged = false;
   try {
     const { stdout, stderr } = await zebar.shellExec('powershell.exe', [
-      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File', script,
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File', paths.wallpaper,
     ]);
     const text = stdout.trim();
     if (!text) throw new Error(stderr.trim() || 'Wallpaper helper returned no colors');
@@ -558,16 +592,27 @@ async function updatePalette() {
     }
     latestPalette = text;
   } catch (error) {
+    latestPalette = '';
     console.warn('Wallpaper palette:', error);
   } finally {
-    window.setTimeout(updatePalette, 5000);
+    loadingPalette = false;
+    paletteTimer = window.setTimeout(updatePalette, paletteChanged ? 0 : latestPalette ? 300000 : 15000);
   }
 }
 
 async function followVirtualDesktop() {
   const watcher = await zebar.shellSpawn(
-    'C:\\Users\\Matthew\\Personal\\dotfiles\\.config\\zebar\\watch-virtual-desktop.exe',
+    paths.desktop,
   );
+  desktopWatcher = watcher;
+  watcher.onExit(() => { desktopWatcher = null; });
+  watcher.onStdout(line => {
+    const [event, action, value] = line.trim().split(' ');
+    if (event === 'fallback' && ((action === 'special' && special.includes(value)) ||
+        (action === 'new' && ['L', 'R'].includes(value)))) {
+      void launchWorkspaceHelper(action, value);
+    }
+  });
   let previousWorkspace = providers.outputMap.glazewm?.focusedWorkspace?.id;
   let pendingFocus;
   function hasOpenWindow(container) {
@@ -609,7 +654,7 @@ async function watchAutoHide() {
   if (widget.isPreview) return;
   const { x, y } = await widget.tauriWindow.outerPosition();
   const watcher = await zebar.shellSpawn(
-    'C:\\Users\\Matthew\\Personal\\dotfiles\\.config\\zebar\\hide-bar.exe',
+    paths.hide,
     ['--watch', String(x + 1), String(y + 1)],
   );
   const bar = document.querySelector('.bar');
@@ -656,7 +701,7 @@ async function watchAutoHide() {
   }
 
   const windowCommand = (id, ...args) => zebar.shellExec(
-      'C:\\Program Files\\glzr.io\\GlazeWM\\cli\\glazewm.exe',
+      paths.cli,
       ['command', '--id', id, ...args]);
 
   // GlazeWM can restore the floating placement at the end of a drag.
@@ -738,6 +783,11 @@ async function watchAutoHide() {
 
   watcher.onStdout(line => {
     const [event, handle, px, py] = line.trim().split(' ');
+    if (event === 'theme') {
+      if (!themeRequestPending) displayTheme(handle);
+      return;
+    }
+    if (event === 'wallpaper') return void updatePalette();
     if (event === 'flash') return requestAttention(Number(handle));
     if (event === 'released') {
       void restoreTiling(Number(handle)).catch(error => console.warn('Workspace tiling:', error));
@@ -761,7 +811,7 @@ async function watchAutoHide() {
     const preview = event === 'drag' || event === 'oledrag';
     if (!preview && event !== 'drop' && event !== 'oledrop') {
       resetDrop();
-      if (event !== 'leave') setState(event);
+      if (['conceal', 'reveal', 'pin'].includes(event)) setState(event);
       return;
     }
     if (dragHandle !== handle) resetDrop();
@@ -788,11 +838,12 @@ async function watchAutoHide() {
         if (dragged) break;
       }
     }
-    const valid = dragged && source.name !== workspaceName(name);
+    const destination = name && workspaceName(name);
+    const valid = dragged && source.name !== destination;
     if (preview) {
       // Allow hovering back to the source. Keep + exclusively for drops.
       const canSwitch = name && (content || dragged) && target !== plus &&
-        !workspaces.some(w => w.name === workspaceName(name) && w.isDisplayed);
+        !workspaces.some(w => w.name === destination && w.isDisplayed);
       hoverWorkspace(canSwitch ? name : undefined, content ? null : dragged);
       mark(valid || canSwitch ? target : null);
       return;
@@ -809,10 +860,23 @@ async function watchAutoHide() {
   });
 }
 
-providers.onOutput(render);
+// Coalesce bursts without delaying the commands that actually switch workspaces.
+let framePending = false;
+function scheduleRender() {
+  if (framePending) return;
+  framePending = true;
+  requestAnimationFrame(() => {
+    framePending = false;
+    render();
+  });
+}
+providers.onOutput(scheduleRender);
 render();
 updateClock();
-window.setInterval(updateClock, 1000);
+
+// Also refresh occasionally if a watcher exits or the initial event was missed.
 void updatePalette();
+void updateTheme();
+window.setInterval(updateTheme, 300000);
 void followVirtualDesktop().catch(error => console.warn('Virtual desktop watcher:', error));
 void watchAutoHide().catch(error => console.warn('Zebar auto-hide:', error));

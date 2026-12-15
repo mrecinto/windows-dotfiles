@@ -48,15 +48,20 @@ try {
     if (-not (Test-Path -LiteralPath $palettePath)) {
         $normalized = Join-Path $cache 'wallpaper.png'
         $config = Join-Path $PSScriptRoot 'matugen.toml'
-        $wslSource = & wsl.exe -d Ubuntu --exec wslpath -u $image.FullName.Replace('\', '/')
+        $wsl = @()
+        if ($env:ZEBAR_WSL_DISTRO) { $wsl += @('-d', $env:ZEBAR_WSL_DISTRO) }
+        $wsl += '--exec'
+        $wslSource = & wsl.exe @wsl wslpath -u $image.FullName.Replace('\', '/')
         if ($LASTEXITCODE -ne 0) { throw 'WSL could not resolve the wallpaper path.' }
-        $wslImage = & wsl.exe -d Ubuntu --exec wslpath -u $normalized.Replace('\', '/')
+        $wslImage = & wsl.exe @wsl wslpath -u $normalized.Replace('\', '/')
         if ($LASTEXITCODE -ne 0) { throw 'WSL could not resolve the wallpaper cache path.' }
-        $wslConfig = & wsl.exe -d Ubuntu --exec wslpath -u $config.Replace('\', '/')
+        $wslConfig = & wsl.exe @wsl wslpath -u $config.Replace('\', '/')
         if ($LASTEXITCODE -ne 0) { throw 'WSL could not resolve the Matugen config path.' }
-        & wsl.exe -d Ubuntu --exec /usr/bin/magick $wslSource -auto-orient -thumbnail '512x512>' -strip $wslImage
+        & wsl.exe @wsl magick $wslSource -auto-orient -thumbnail '512x512>' -strip $wslImage
         if ($LASTEXITCODE -ne 0) { throw 'ImageMagick could not normalize the wallpaper.' }
-        $output = & wsl.exe -d Ubuntu --exec /home/matthew/.local/bin/matugen -c $wslConfig image $wslImage --mode dark --source-color-index 0 --json hex --old-json-output
+        $matugen = (& wsl.exe @wsl sh -c 'PATH=$HOME/.local/bin:$PATH; command -v matugen')
+        if ($LASTEXITCODE -ne 0 -or !$matugen) { throw 'Matugen is missing from WSL.' }
+        $output = & wsl.exe @wsl $matugen -c $wslConfig image $wslImage --mode dark --source-color-index 0 --json hex --old-json-output
         if ($LASTEXITCODE -ne 0) { throw 'Matugen could not generate wallpaper colors.' }
         $colors = ($output | Out-String | ConvertFrom-Json).colors
         $palette = [ordered]@{}

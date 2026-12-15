@@ -1,5 +1,4 @@
-// Build with .NET Framework csc.exe /target:winexe /reference:System.Web.Extensions.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll cycle-windows.cs scratchpad.cs gaming-workspace.cs.
-// Use /out:scratchpad-host.exe to build the resident scratchpad helper from the same sources.
+// Build with build-wm.ps1 from the repository root.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -16,10 +15,11 @@ using System.Web.Script.Serialization;
 
 internal static partial class CycleWindows
 {
+    private static readonly Uri GlazeEndpoint = new Uri("ws://127.0.0.1:6123");
     private const string RecentOnMonitor = "--recent-on-monitor";
     private const string MoveToOtherMonitor = "--move-to-other-monitor";
     private const string FocusPrefix = "--focus-";
-    private const string LetterWorkspaces = "WSDIO";
+    private const int SlotCount = 10;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Point
@@ -65,8 +65,8 @@ internal static partial class CycleWindows
             if (args[0] == "--new-workspace")
             {
                 // Route Zebar's + through the resident Alt+C handler, including its pause guard.
-                var host = FindWindow(null, HotkeysWindowTitle);
-                return host != IntPtr.Zero && PostMessage(host, NewWorkspaceMessage,
+                var host = FindWindow(null, WorkspaceProtocol.HotkeysWindowTitle);
+                return host != IntPtr.Zero && PostMessage(host, WorkspaceProtocol.NewWorkspaceMessage,
                     new IntPtr('C'), new IntPtr(args.Length == 1 ? 0 : args[1] == "R" ? 2 : 1)) ? 0 : 1;
             }
             if (args[0] == "--close-workspace") return CloseWorkspace();
@@ -83,15 +83,15 @@ internal static partial class CycleWindows
         }
         if (args.Length == 2 && IsSpecialWorkspace(args[1]))
         {
-            if (args[0] == "--special") return RunScratchpad(args[1]);
+            if (args[0] == "--special") return OpenRecentSpecialWorkspace(args[1]);
             if (args[0] == "--stash") return StashSpecialWorkspace(args[1]);
         }
 
         int from = 0, to = 0;
         Guid source = Guid.Empty;
         var reorder = args.Length == 4 && args[0] == "--reorder" &&
-            int.TryParse(args[1], out from) && from >= 1 && from <= 10 &&
-            int.TryParse(args[2], out to) && to >= 1 && to <= 10 && from != to &&
+            int.TryParse(args[1], out from) && from >= 1 && from <= SlotCount &&
+            int.TryParse(args[2], out to) && to >= 1 && to <= SlotCount && from != to &&
             Guid.TryParse(args[3], out source);
         Guid transferId = Guid.Empty;
         var transfer = args.Length == 2 && args[0] == "--transfer" && Guid.TryParse(args[1], out transferId);
@@ -108,6 +108,7 @@ internal static partial class CycleWindows
             !IsWorkspaceName(args[0])))
             return 2;
 
+        if (transfer) SetProcessDpiAwarenessContext(new IntPtr(-4));
         var destination = args.Length == 1 ? args[0] : null;
         try
         {
@@ -115,7 +116,7 @@ internal static partial class CycleWindows
             using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
             {
                 var token = timeout.Token;
-                socket.ConnectAsync(new Uri("ws://127.0.0.1:6123"), token).GetAwaiter().GetResult();
+                socket.ConnectAsync(GlazeEndpoint, token).GetAwaiter().GetResult();
                 if (reorder)
                     WithWorkspaceLock(() => ReorderWorkspace(socket, token, from, to, source));
                 else if (transfer)
@@ -180,7 +181,7 @@ internal static partial class CycleWindows
     private static bool IsSlot(string name)
     {
         int number;
-        return int.TryParse(name, out number) && number >= 0 && number <= 10 && name == number.ToString();
+        return int.TryParse(name, out number) && number >= 0 && number <= SlotCount && name == number.ToString();
     }
 
     private static bool IsLocal(string name)
@@ -189,7 +190,7 @@ internal static partial class CycleWindows
     }
 
     // Slot 0 is addressable by shortcut but never allocated or renumbered.
-    private static readonly IEnumerable<int> AutomaticSlots = Enumerable.Range(1, 10);
+    private static readonly IEnumerable<int> AutomaticSlots = Enumerable.Range(1, SlotCount);
 
     private static bool IsAutomaticWorkspace(string name)
     {
@@ -198,7 +199,32 @@ internal static partial class CycleWindows
 
     private static string Prefix(Dictionary<string, object> monitor)
     {
-        return Equals(monitor["hardwareId"], "BNQ78E7") ? "R" : "L";
+        // Use GlazeWM's bound workspaces, including when a letter is displayed.
+        foreach (var child in ScratchpadChildren(monitor))
+        {
+            var name = (string)child["name"];
+            if (IsLocal(name)) return name.Substring(0, 1);
+        }
+        return Convert.ToInt32(monitor["x"]) > 0 ? "R" : "L";
+    }
+
+    // Use the destination widget's physical bounds, including its current DPI.
+    private static bool OverWorkspaceBar(Point cursor, IntPtr display)
+    {
+        var found = false;
+        var title = new StringBuilder(128);
+        EnumWindows((window, state) =>
+        {
+            Rect bounds;
+            if (!IsWindowVisible(window) || MonitorFromWindow(window, 0) != display ||
+                !GetWindowRect(window, out bounds) ||
+                cursor.X < bounds.Left || cursor.X >= bounds.Right ||
+                cursor.Y < bounds.Top || cursor.Y >= bounds.Bottom) return true;
+            found = GetWindowText(window, title, title.Capacity) > 0 &&
+                title.ToString() == WorkspaceProtocol.BarTitle;
+            return !found;
+        }, IntPtr.Zero);
+        return found;
     }
 
     private static void MoveWorkspaceToOtherMonitor(ClientWebSocket socket, CancellationToken token,
@@ -220,10 +246,8 @@ internal static partial class CycleWindows
         {
             Point cursor;
             if (!GetPhysicalCursorPos(out cursor)) return;
-            var x = cursor.X - Convert.ToInt32(target["x"]);
-            var y = cursor.Y - Convert.ToInt32(target["y"]);
-            if (x < 0 || x >= Convert.ToInt32(target["width"]) || y < 0 ||
-                y >= 36 * Convert.ToDouble(target["scaleFactor"] ?? 1)) return;
+            var display = new IntPtr(Convert.ToInt64(target["handle"]));
+            if (MonitorFromPoint(cursor, 0) != display || !OverWorkspaceBar(cursor, display)) return;
         }
         var prefix = Prefix(target);
         var free = AutomaticSlots.Select(n => prefix + n)
@@ -250,12 +274,12 @@ internal static partial class CycleWindows
         var target = useFocusedDisplay ? focused : EmptyDesktopMonitor(monitors) ?? focused;
         if (target == null) return;
 
-        var current = ((object[])target["children"]).Cast<Dictionary<string, object>>()
+        var current = ScratchpadChildren(target)
             .First(workspace => Equals(workspace["isDisplayed"], true));
         var currentName = (string)current["name"];
         if (target != focused)
             Request(socket, token, "command focus --workspace " + currentName);
-        var toggleOnRefocus = !IsReturnWorkspace(name) && name != ScratchpadWorkspace;
+        var toggleOnRefocus = !IsLocal(name) && name != ScratchpadWorkspace;
         var stateDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "GlazeWM-shortcuts");
         var statePath = Path.Combine(stateDirectory, Path.GetFileName((string)target["deviceName"]) + "-numbered.txt");
@@ -267,15 +291,15 @@ internal static partial class CycleWindows
             var savedId = File.Exists(statePath) ? File.ReadAllText(statePath) : null;
             var saved = ScratchpadChildren(target).FirstOrDefault(w => Equals(w["id"], savedId));
             var origin = saved == null ? null : (string)saved["name"];
-            if (origin == name || !IsReturnWorkspace(origin) || monitors.Any(monitor => monitor != target &&
-                ((object[])monitor["children"]).Cast<Dictionary<string, object>>()
+            if (origin == name || !IsLocal(origin) || monitors.Any(monitor => monitor != target &&
+                ScratchpadChildren(monitor)
                     .Any(workspace => Equals(workspace["name"], origin))))
             {
-                var workspaceNames = ((object[])target["children"]).Cast<Dictionary<string, object>>()
+                var workspaceNames = ScratchpadChildren(target)
                     .ToDictionary(workspace => (string)workspace["id"], workspace => (string)workspace["name"]);
                 origin = ((object[])target["childFocusOrder"]).Cast<string>()
                     .Where(workspaceNames.ContainsKey).Select(id => workspaceNames[id])
-                    .FirstOrDefault(workspace => workspace != name && IsReturnWorkspace(workspace));
+                    .FirstOrDefault(workspace => workspace != name && IsLocal(workspace));
             }
             if (origin != null)
                 Request(socket, token, "command focus --workspace " + origin);
@@ -284,7 +308,7 @@ internal static partial class CycleWindows
 
         foreach (var source in monitors)
         {
-            var workspace = ((object[])source["children"]).Cast<Dictionary<string, object>>()
+            var workspace = ScratchpadChildren(source)
                 .FirstOrDefault(child => Equals(child["name"], name));
             if (workspace == null) continue;
             if (source == target) break;
@@ -297,7 +321,7 @@ internal static partial class CycleWindows
         }
 
         Request(socket, token, "command focus --workspace " + name);
-        if (toggleOnRefocus && IsReturnWorkspace(currentName))
+        if (toggleOnRefocus && IsLocal(currentName))
         {
             Directory.CreateDirectory(stateDirectory);
             File.WriteAllText(statePath, (string)current["id"]);
@@ -324,7 +348,7 @@ internal static partial class CycleWindows
             if (cursor.X < x || cursor.X >= x + Convert.ToInt32(monitor["width"]) ||
                 cursor.Y < y || cursor.Y >= y + Convert.ToInt32(monitor["height"])) continue;
 
-            var displayed = ((object[])monitor["children"]).Cast<Dictionary<string, object>>()
+            var displayed = ScratchpadChildren(monitor)
                 .FirstOrDefault(workspace => Equals(workspace["isDisplayed"], true));
             if (displayed != null && ((object[])displayed["children"]).Length == 0) return monitor;
             break;
@@ -334,12 +358,7 @@ internal static partial class CycleWindows
 
     private static bool IsWorkspaceName(string name)
     {
-        return IsSlot(name) || IsReturnWorkspace(name) || (name.Length == 1 && LetterWorkspaces.Contains(name));
-    }
-
-    private static bool IsReturnWorkspace(string name)
-    {
-        return IsLocal(name);
+        return IsSlot(name) || IsLocal(name) || (name != ScratchpadWorkspace && IsSpecialWorkspace(name));
     }
 
     private static string DirectionToMonitor(Dictionary<string, object>[] monitors,
@@ -875,14 +894,13 @@ internal static partial class CycleWindows
     private static string FocusRecentOnMonitor(ClientWebSocket socket, CancellationToken token,
         bool useSpecialOverlay = false)
     {
-        var data = (Dictionary<string, object>)Request(socket, token, "query monitors")["data"];
-        foreach (Dictionary<string, object> monitor in (object[])data["monitors"])
+        foreach (var monitor in ScratchpadMonitors(socket, token))
         {
             if (!Equals(monitor["hasFocus"], true)) continue;
             var showOverlay = useSpecialOverlay && IsOverlayMonitor(monitor);
             if (showOverlay && RequestBackdropClose()) return null;
 
-            var workspaces = ((object[])monitor["children"]).Cast<Dictionary<string, object>>()
+            var workspaces = ScratchpadChildren(monitor)
                 .ToDictionary(workspace => (string)workspace["id"]);
             foreach (string id in (object[])monitor["childFocusOrder"])
             {
@@ -957,6 +975,8 @@ internal static partial class CycleWindows
         return result;
     }
 
+    private const int MaxMessageBytes = 16 * 1024 * 1024;
+
     private static async Task<Dictionary<string, object>> ReadGlazeMessage(ClientWebSocket socket,
         CancellationToken token)
     {
@@ -968,12 +988,14 @@ internal static partial class CycleWindows
             {
                 response = await socket.ReceiveAsync(buffer, token).ConfigureAwait(false);
                 if (response.MessageType != WebSocketMessageType.Text) return null;
+                if (message.Length + response.Count > MaxMessageBytes)
+                    throw new IOException("GlazeWM response too large.");
                 message.Write(buffer.Array, buffer.Offset, response.Count);
             }
             while (!response.EndOfMessage);
 
-            var json = Encoding.UTF8.GetString(message.ToArray());
-            return new JavaScriptSerializer().DeserializeObject(json) as Dictionary<string, object>;
+            var json = Encoding.UTF8.GetString(message.GetBuffer(), 0, (int)message.Length);
+            return new JavaScriptSerializer { MaxJsonLength = MaxMessageBytes }.DeserializeObject(json) as Dictionary<string, object>;
         }
     }
 }

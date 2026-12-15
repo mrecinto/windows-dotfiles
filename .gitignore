@@ -9,3 +9,6 @@
 /.config/glazewm/errors.log
 /.config/zebar/watch-virtual-desktop.exe
 /.config/zebar/hide-bar.exe
+/.config/glazewm/config.yaml
+/.config/zebar/zpack.json
+/.config/zebar/paths.js

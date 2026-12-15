@@ -14,18 +14,11 @@ using System.Windows.Forms;
 internal static partial class CycleWindows
 {
     private const string ScratchpadWorkspace = "A";
-    private const string SpecialWorkspaces = "WASDIO";
-    private const string OverlayMonitorHardwareId = "MSI6CD7";
     private const string ScratchpadSignal = @"Local\GlazeWM-Scratchpad-Close";
     private const string ScratchpadCycleSignal = @"Local\GlazeWM-Scratchpad-Cycle";
     private const string HotkeyStopSignal = @"Local\GlazeWM-Scratchpad-Stop";
-    private const string BackdropTitle = "GlazeWM Scratchpad Backdrop";
-    private const string HotkeysWindowTitle = "GlazeWM Scratchpad Hotkeys";
-    private const int HotkeyMessage = 0x0312;
-    private const int RecentWorkspaceMessage = 0x8052;
     private const int SwitchSpecialWorkspaceMessage = 0x8051;
     private const int CloseSpecialWorkspaceMessage = 0x8053;
-    private const int NewWorkspaceMessage = 0x8056;
 
     [DllImport("user32.dll")]
     private static extern bool SetProcessDpiAwarenessContext(IntPtr context);
@@ -167,12 +160,12 @@ internal static partial class CycleWindows
 
     private static bool IsSpecialWorkspace(string name)
     {
-        return name != null && name.Length == 1 && SpecialWorkspaces.Contains(name);
+        return name != null && name.Length == 1 && WorkspaceProtocol.SpecialWorkspaces.Contains(name);
     }
 
     private static bool IsOverlayMonitor(Dictionary<string, object> monitor)
     {
-        return Equals(monitor["hardwareId"], OverlayMonitorHardwareId);
+        return Prefix(monitor) == "L";
     }
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -197,13 +190,14 @@ internal static partial class CycleWindows
                         (state, timedOut) => window.BeginInvoke(new Action(Application.ExitThread)),
                         null, Timeout.Infinite, true);
                     var workspaceState = Task.Run(() => window.WatchWorkspaceState(lifetime.Token));
+                    var shortcuts = Task.Run(() => window.ProcessSwitches(lifetime.Token));
                     var hoverFocus = Task.Run(() => window.WatchHoverFocus(lifetime.Token));
                     try { Application.Run(); }
                     finally
                     {
                         wait.Unregister(null);
                         lifetime.Cancel();
-                        Task.WhenAll(workspaceState, hoverFocus).GetAwaiter().GetResult();
+                        Task.WhenAll(workspaceState, hoverFocus, shortcuts).GetAwaiter().GetResult();
                     }
                 }
                 return 0;
@@ -230,14 +224,14 @@ internal static partial class CycleWindows
 
     private static bool RequestBackdropClose()
     {
-        var backdrop = FindWindow(null, BackdropTitle);
+        var backdrop = FindWindow(null, WorkspaceProtocol.BackdropTitle);
         return backdrop != IntPtr.Zero && PostMessage(backdrop, CloseSpecialWorkspaceMessage,
             IntPtr.Zero, IntPtr.Zero);
     }
 
     private static bool CloseBackdropOnForegroundMonitor()
     {
-        var backdrop = FindWindow(null, BackdropTitle);
+        var backdrop = FindWindow(null, WorkspaceProtocol.BackdropTitle);
         if (backdrop == IntPtr.Zero) return false;
         var foregroundMonitor = MonitorFromWindow(GetForegroundWindow(), 0);
         return foregroundMonitor != IntPtr.Zero && foregroundMonitor == MonitorFromWindow(backdrop, 0) &&
@@ -253,23 +247,65 @@ internal static partial class CycleWindows
 
     private static int OpenRecentSpecialWorkspace(string name)
     {
-        var host = FindWindow(null, HotkeysWindowTitle);
-        if (host != IntPtr.Zero && PostMessage(host, HotkeyMessage, new IntPtr(name[0]), IntPtr.Zero))
+        var host = FindWindow(null, WorkspaceProtocol.HotkeysWindowTitle);
+        if (host != IntPtr.Zero && PostMessage(host, WorkspaceProtocol.HotkeyMessage, new IntPtr(name[0]), IntPtr.Zero))
             return 0;
         return RunScratchpad(name);
     }
 
     private static bool NotifyOpenBackdrop(string name)
     {
-        var backdrop = FindWindow(null, BackdropTitle);
+        var backdrop = FindWindow(null, WorkspaceProtocol.BackdropTitle);
         return backdrop != IntPtr.Zero && PostMessage(backdrop, SwitchSpecialWorkspaceMessage,
             new IntPtr(name[0]), IntPtr.Zero);
     }
 
+    // One connection per serial consumer. Never replay a partially completed command.
+    private sealed class CommandSession : IDisposable
+    {
+        private ClientWebSocket socket;
+
+        public void Run(CancellationToken cancellation, Action<ClientWebSocket, CancellationToken> action)
+        {
+            using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
+            {
+                timeout.CancelAfter(TimeSpan.FromSeconds(3));
+                try
+                {
+                    if (socket == null || socket.State != WebSocketState.Open)
+                    {
+                        Dispose();
+                        socket = new ClientWebSocket();
+                        socket.ConnectAsync(GlazeEndpoint, timeout.Token).GetAwaiter().GetResult();
+                    }
+                    action(socket, timeout.Token);
+                }
+                catch
+                {
+                    Dispose();
+                    throw;
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            if (socket != null) socket.Dispose();
+            socket = null;
+        }
+    }
+
+    private static int? ShortcutSlot(int key)
+    {
+        if (key == 9) return -1; // Alt+Tab
+        if (key == 0xC0) return 0; // Alt+tilde
+        if (key == '0') return SlotCount;
+        if (key >= '1' && key <= '9') return key - '0';
+        return null;
+    }
+
     private sealed class ScratchpadHotkeys : Form
     {
-        // Keep these letters available for the matching Alt bindings in config.yaml.
-        private const string GlazeWmAltLetters = "EFHJKLQV";
         private readonly List<int> registered = new List<int>();
         private readonly Dictionary<long, EventWaitHandle> specialWorkspaceBars =
             new Dictionary<long, EventWaitHandle>();
@@ -277,16 +313,56 @@ internal static partial class CycleWindows
         private readonly InputHook recentWorkspaceHook;
         private readonly IntPtr hook;
         private volatile bool workspaceInputEnabled;
-        private bool capturedTab;
+        private readonly HashSet<int> capturedKeys = new HashSet<int>();
+        private readonly System.Collections.Concurrent.BlockingCollection<int> switches =
+            new System.Collections.Concurrent.BlockingCollection<int>(32);
+
+        // The keyboard hook must never wait on IPC. Keep rapid Alt presses in order.
+        public void ProcessSwitches(CancellationToken token)
+        {
+            using (var session = new CommandSession())
+            try
+            {
+                foreach (var slot in switches.GetConsumingEnumerable(token))
+                {
+                    if (!workspaceInputEnabled) continue;
+                    try
+                    {
+                        lock (recentWorkspaceLock)
+                        {
+                            if (!workspaceInputEnabled || token.IsCancellationRequested) continue;
+                            if (slot < 0 && CloseBackdropOnForegroundMonitor()) continue;
+                            string special = null;
+                            session.Run(token, (socket, timeout) =>
+                            {
+                                if (slot < 0)
+                                    special = FocusRecentOnMonitor(socket, timeout, true);
+                                else
+                                {
+                                    var monitor = ScratchpadMonitors(socket, timeout)
+                                        .Single(m => Equals(m["hasFocus"], true));
+                                    Request(socket, timeout, "command focus --workspace " + Prefix(monitor) + slot);
+                                }
+                            });
+                            if (special != null) OpenRecentSpecialWorkspace(special);
+                        }
+                    }
+                    catch (Exception error)
+                    {
+                        if (!token.IsCancellationRequested) LogScratchpadError(error);
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+        }
 
         public ScratchpadHotkeys()
         {
-            Text = HotkeysWindowTitle;
+            Text = WorkspaceProtocol.HotkeysWindowTitle;
             const uint alt = 1, noRepeat = 0x4000;
             var unavailable = new List<char>();
-            for (var key = 'A'; key <= 'Z'; key++)
+            foreach (var key in WorkspaceProtocol.SpecialWorkspaces + "C")
             {
-                if (GlazeWmAltLetters.Contains(key)) continue;
                 if (RegisterHotKey(Handle, key, noRepeat | alt, key))
                     registered.Add(key);
                 else
@@ -304,22 +380,23 @@ internal static partial class CycleWindows
 
         private IntPtr OnKeyboardInput(int code, IntPtr message, IntPtr key)
         {
-            const int tab = 9;
             const int altDown = 0x20, keyUp = 0x80;
-            if (code >= 0 && Marshal.ReadInt32(key) == tab)
+            var vk = code >= 0 ? Marshal.ReadInt32(key) : 0;
+            var slot = ShortcutSlot(vk);
+            if (slot.HasValue)
             {
                 var flags = Marshal.ReadInt32(key, 8);
-                if (capturedTab)
+                if (capturedKeys.Contains(vk))
                 {
-                    if ((flags & keyUp) != 0) capturedTab = false;
+                    if ((flags & keyUp) != 0) capturedKeys.Remove(vk);
                     return new IntPtr(1);
                 }
                 if (workspaceInputEnabled && (flags & (altDown | keyUp)) == altDown &&
                     GetAsyncKeyState(0x10) >= 0 && GetAsyncKeyState(0x11) >= 0 &&
                     GetAsyncKeyState(0x5B) >= 0 && GetAsyncKeyState(0x5C) >= 0 &&
-                    PostMessage(Handle, RecentWorkspaceMessage, IntPtr.Zero, IntPtr.Zero))
+                    switches.TryAdd(slot.Value))
                 {
-                    capturedTab = true;
+                    capturedKeys.Add(vk);
                     return new IntPtr(1);
                 }
             }
@@ -333,6 +410,7 @@ internal static partial class CycleWindows
             var previousForeground = IntPtr.Zero;
             var previousTarget = IntPtr.Zero;
             var previousMonitor = IntPtr.Zero;
+            using (var session = new CommandSession())
             try
             {
                 while (true)
@@ -369,8 +447,8 @@ internal static partial class CycleWindows
 
                     try
                     {
-                        WithScratchpadConnection((socket, timeout) =>
-                            FocusHoveredWindow(socket, timeout, foreground, target, monitor), token);
+                        session.Run(token, (socket, timeout) =>
+                            FocusHoveredWindow(socket, timeout, foreground, target, monitor));
                     }
                     catch (Exception error)
                     {
@@ -441,7 +519,7 @@ internal static partial class CycleWindows
             {
                 if (!specialWorkspaceBars.ContainsKey(monitor))
                     specialWorkspaceBars.Add(monitor, new EventWaitHandle(true, EventResetMode.ManualReset,
-                        @"Local\ZebarSpecialWorkspace-" + monitor));
+                        WorkspaceProtocol.SpecialSignal + monitor));
             }
         }
 
@@ -454,15 +532,14 @@ internal static partial class CycleWindows
                     using (var events = new ClientWebSocket())
                     using (var queries = new ClientWebSocket())
                     {
-                        var endpoint = new Uri("ws://127.0.0.1:6123");
                         bool paused;
                         using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
                         {
                             timeout.CancelAfter(TimeSpan.FromSeconds(3));
-                            await events.ConnectAsync(endpoint, timeout.Token).ConfigureAwait(false);
+                            await events.ConnectAsync(GlazeEndpoint, timeout.Token).ConfigureAwait(false);
                             Request(events, timeout.Token,
                                 "sub -e pause_changed application_exiting focus_changed workspace_activated workspace_updated workspace_deactivated monitor_removed");
-                            await queries.ConnectAsync(endpoint, timeout.Token).ConfigureAwait(false);
+                            await queries.ConnectAsync(GlazeEndpoint, timeout.Token).ConfigureAwait(false);
                             paused = Equals(Request(queries, timeout.Token, "query paused")["data"], true);
                             workspaceInputEnabled = !paused;
                             var monitors = ScratchpadMonitors(queries, timeout.Token);
@@ -483,16 +560,11 @@ internal static partial class CycleWindows
                                 {
                                     paused = Equals(Request(queries, timeout.Token, "query paused")["data"], true);
                                     workspaceInputEnabled = !paused;
-                                    var monitors = ScratchpadMonitors(queries, timeout.Token);
-                                    if (!paused) CompactWorkspaces(queries, timeout.Token, monitors);
                                 }
-                                else
-                                {
-                                    var monitors = ScratchpadMonitors(queries, timeout.Token);
-                                    UpdateSpecialWorkspaceBars(monitors);
-                                    if (!paused && !Equals(data["eventType"], "focus_changed"))
-                                        CompactWorkspaces(queries, timeout.Token, monitors);
-                                }
+                                var monitors = ScratchpadMonitors(queries, timeout.Token);
+                                UpdateSpecialWorkspaceBars(monitors);
+                                if (!paused && !Equals(data["eventType"], "focus_changed"))
+                                    CompactWorkspaces(queries, timeout.Token, monitors);
                             }
                         }
                     }
@@ -515,12 +587,12 @@ internal static partial class CycleWindows
 
         protected override void WndProc(ref Message message)
         {
-            if (message.Msg == HotkeyMessage || message.Msg == NewWorkspaceMessage)
+            if (message.Msg == WorkspaceProtocol.HotkeyMessage || message.Msg == WorkspaceProtocol.NewWorkspaceMessage)
             {
                 var name = ((char)message.WParam.ToInt32()).ToString();
                 if (name == "C" && workspaceInputEnabled)
                 {
-                    var side = message.Msg == NewWorkspaceMessage ? message.LParam.ToInt32() : 0;
+                    var side = message.Msg == WorkspaceProtocol.NewWorkspaceMessage ? message.LParam.ToInt32() : 0;
                     ThreadPool.QueueUserWorkItem(state =>
                     {
                         lock (recentWorkspaceLock)
@@ -536,18 +608,6 @@ internal static partial class CycleWindows
                     worker.SetApartmentState(ApartmentState.STA);
                     worker.Start();
                 }
-                return;
-            }
-            if (message.Msg == RecentWorkspaceMessage)
-            {
-                if (!workspaceInputEnabled || CloseBackdropOnForegroundMonitor()) return;
-                ThreadPool.QueueUserWorkItem(state =>
-                {
-                    lock (recentWorkspaceLock)
-                    {
-                        if (workspaceInputEnabled) SwitchRecentWorkspace();
-                    }
-                });
                 return;
             }
             base.WndProc(ref message);
@@ -641,9 +701,14 @@ internal static partial class CycleWindows
     {
         var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "GlazeWM-shortcuts");
-        Directory.CreateDirectory(directory);
-        File.AppendAllText(Path.Combine(directory, "scratchpad.log"),
-            DateTime.Now.ToString("s") + " " + error.Message + Environment.NewLine);
+        try
+        {
+            Directory.CreateDirectory(directory);
+            File.AppendAllText(Path.Combine(directory, "scratchpad.log"),
+                DateTime.Now.ToString("s") + " " + error.Message + Environment.NewLine);
+        }
+        catch (IOException) { Console.Error.WriteLine(error.Message); }
+        catch (UnauthorizedAccessException) { Console.Error.WriteLine(error.Message); }
         return 1;
     }
 
@@ -880,17 +945,18 @@ internal static partial class CycleWindows
             using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
                 timeout.CancelAfter(TimeSpan.FromSeconds(3));
-                await events.ConnectAsync(new Uri("ws://127.0.0.1:6123"), timeout.Token).ConfigureAwait(false);
+                await events.ConnectAsync(GlazeEndpoint, timeout.Token).ConfigureAwait(false);
                 Request(events, timeout.Token, "sub -e focus_changed focused_container_moved window_managed window_unmanaged workspace_updated workspace_deactivated monitor_updated monitor_removed application_exiting");
             }
 
+            using (var session = new CommandSession())
             while (!token.IsCancellationRequested)
             {
                 var observedRevision = revision();
                 var name = activeWorkspace();
                 Dictionary<string, object> workspace = null;
                 var windows = new List<Dictionary<string, object>>();
-                WithScratchpadConnection((socket, queryToken) =>
+                session.Run(token, (socket, queryToken) =>
                 {
                     var monitor = ScratchpadMonitors(socket, queryToken)
                         .FirstOrDefault(item => Equals(item["deviceName"], display));
@@ -941,7 +1007,7 @@ internal static partial class CycleWindows
         {
             timeout.CancelAfter(TimeSpan.FromSeconds(3));
             var token = timeout.Token;
-            socket.ConnectAsync(new Uri("ws://127.0.0.1:6123"), token).GetAwaiter().GetResult();
+            socket.ConnectAsync(GlazeEndpoint, token).GetAwaiter().GetResult();
             action(socket, token);
             socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", token).GetAwaiter().GetResult();
         }
@@ -990,7 +1056,7 @@ internal static partial class CycleWindows
         {
             compositeBackdrop = liveBackdrop;
             FormBorderStyle = FormBorderStyle.None;
-            Text = BackdropTitle;
+            Text = WorkspaceProtocol.BackdropTitle;
             StartPosition = FormStartPosition.Manual;
             ShowInTaskbar = false;
             Bounds = bounds;

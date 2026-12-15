@@ -1,4 +1,4 @@
-// Build with .NET Framework csc.exe /target:exe watch-virtual-desktop.cs.
+// Build with build-wm.ps1 from the repository root.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -13,8 +13,6 @@ using Microsoft.Win32.SafeHandles;
 internal static class WatchVirtualDesktop
 {
     private const string DesktopKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops";
-    private const string BarTitle = "Zebar - wallpaper-bar / bar";
-    private const string SpecialOverlayTitle = "GlazeWM Scratchpad Backdrop";
     private const int NotifyLastSet = 4;
     private const uint SlideFlags = 0x215; // No activation, resize, or z-order change.
     [StructLayout(LayoutKind.Sequential)]
@@ -147,7 +145,7 @@ internal static class WatchVirtualDesktop
             case "Tauri Window":
                 var title = new StringBuilder(128);
                 GetWindowText(window, title, title.Capacity);
-                return title.ToString() != BarTitle;
+                return title.ToString() != WorkspaceProtocol.BarTitle;
             default:
                 return true;
         }
@@ -176,7 +174,7 @@ internal static class WatchVirtualDesktop
 
     private static IntPtr SpecialOverlayMonitor()
     {
-        var overlay = FindWindow(null, SpecialOverlayTitle);
+        var overlay = FindWindow(null, WorkspaceProtocol.BackdropTitle);
         return overlay != IntPtr.Zero && IsWindowVisible(overlay)
             ? MonitorFromWindow(overlay, 0) : IntPtr.Zero;
     }
@@ -226,12 +224,32 @@ internal static class WatchVirtualDesktop
         return IntPtr.Zero;
     }
 
+    [DllImport("user32.dll")]
+    private static extern bool PostMessage(IntPtr window, int message, IntPtr key, IntPtr side);
+
     private static void ReadFocusRequests()
     {
         string line;
         while ((line = Console.In.ReadLine()) != null)
         {
             var fields = line.Split(' ');
+            // Reuse the widget's pipe for tab clicks. Never forward arbitrary commands.
+            if (fields.Length == 2 && fields[1].Length == 1)
+            {
+                var key = fields[1][0];
+                bool create = fields[0] == "new" && (key == 'L' || key == 'R');
+                if (!create && (fields[0] != "special" || !WorkspaceProtocol.SpecialWorkspaces.Contains(key)))
+                    continue;
+                var host = FindWindow(null, WorkspaceProtocol.HotkeysWindowTitle);
+                if (host == IntPtr.Zero || !PostMessage(host,
+                    create ? WorkspaceProtocol.NewWorkspaceMessage : WorkspaceProtocol.HotkeyMessage,
+                    new IntPtr(create ? 'C' : key), new IntPtr(create ? (key == 'R' ? 2 : 1) : 0)))
+                {
+                    Console.WriteLine("fallback " + line);
+                    Console.Out.Flush();
+                }
+                continue;
+            }
             Point point;
             if (fields.Length != 3 || fields[0] != "focus" ||
                 !int.TryParse(fields[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out point.X) ||
@@ -276,7 +294,7 @@ internal static class WatchVirtualDesktop
     private static bool AutoHideActive(IntPtr bar)
     {
         EventWaitHandle active;
-        if (!EventWaitHandle.TryOpenExisting(@"Local\ZebarAutoHide-" + bar.ToInt64() + "-Active", out active))
+        if (!EventWaitHandle.TryOpenExisting(WorkspaceProtocol.Active(bar), out active))
             return false;
         using (active) return active.WaitOne(0);
     }
@@ -310,12 +328,12 @@ internal static class WatchVirtualDesktop
                     MonitorFromWindow(window, 2) == fullscreenMonitor;
                 var title = new StringBuilder(128);
                 GetWindowText(window, title, title.Capacity);
-                if (title.ToString() == BarTitle)
+                if (title.ToString() == WorkspaceProtocol.BarTitle)
                 {
                     if (fullscreenOnMonitor) fullscreenBar = window;
-                    bool visible = desktopVisible && (!fullscreenOnMonitor ||
-                        AutoHideActive(window));
-                    SetBarVisible(window, visible, animate && !AutoHideActive(window), fullscreenOnMonitor);
+                    bool autoHide = AutoHideActive(window);
+                    bool visible = desktopVisible && (!fullscreenOnMonitor || autoHide);
+                    SetBarVisible(window, visible, animate && !autoHide, fullscreenOnMonitor);
                 }
                 return true;
             }, IntPtr.Zero);
