@@ -70,9 +70,6 @@ internal static class HideBar
     private static extern int GetWindowText(IntPtr window, StringBuilder text, int capacity);
 
     [DllImport("user32.dll")]
-    private static extern bool IsWindowVisible(IntPtr window);
-
-    [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
 
     [DllImport("user32.dll")]
@@ -430,8 +427,12 @@ internal static class HideBar
             Notify(show ? "reveal" : "conceal");
         };
 
+        // The fullscreen watcher leaves visibility to this loop while auto-hide is active.
+        var active = new EventWaitHandle(false, EventResetMode.ManualReset,
+            EventName(bar) + "-Active");
         try
         {
+            active.Set();
             Notify(revealed ? "reveal" : "conceal");
             while (!toggle.WaitOne(15) && IsOwnedBy(bar, processId))
             {
@@ -486,6 +487,8 @@ internal static class HideBar
         }
         finally
         {
+            active.Reset();
+            active.Dispose();
             if (IsOwnedBy(bar, processId))
             {
                 if (clipped) SetWindowRgn(bar, IntPtr.Zero, true);
@@ -529,7 +532,7 @@ internal static class HideBar
         var title = new StringBuilder(128);
         EnumWindows((window, data) =>
         {
-            if (!IsWindowVisible(window) || MonitorFromWindow(window, 0) != monitor ||
+            if (MonitorFromWindow(window, 0) != monitor ||
                 GetWindowText(window, title, title.Capacity) == 0 || title.ToString() != BarTitle)
                 return true;
 

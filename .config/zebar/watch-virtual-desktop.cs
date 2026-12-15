@@ -30,9 +30,6 @@ internal static class WatchVirtualDesktop
     }
 
     [DllImport("user32.dll")]
-    private static extern bool GetCursorPos(out Point cursor);
-
-    [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -276,19 +273,12 @@ internal static class WatchVirtualDesktop
         SetWindowRgn(window, IntPtr.Zero, true);
     }
 
-    private static bool ShouldReveal(IntPtr monitor, IntPtr bar)
+    private static bool AutoHideActive(IntPtr bar)
     {
-        Point cursor;
-        var info = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
-        if (!GetCursorPos(out cursor) || MonitorFromPoint(cursor, 0) != monitor ||
-            !GetMonitorInfo(monitor, ref info)) return false;
-
-        // Enter at the physical edge, then allow interaction across the whole bar.
-        if (cursor.Y == info.Bounds.Top) return true;
-        Rect bounds;
-        return IsWindowVisible(bar) && GetWindowRect(bar, out bounds) &&
-            cursor.X >= bounds.Left && cursor.X < bounds.Right &&
-            cursor.Y >= bounds.Top && cursor.Y < bounds.Bottom;
+        EventWaitHandle active;
+        if (!EventWaitHandle.TryOpenExisting(@"Local\ZebarAutoHide-" + bar.ToInt64() + "-Active", out active))
+            return false;
+        using (active) return active.WaitOne(0);
     }
 
     private static void SetBarVisible(IntPtr window, bool visible, bool animate, bool fullscreen)
@@ -324,8 +314,8 @@ internal static class WatchVirtualDesktop
                 {
                     if (fullscreenOnMonitor) fullscreenBar = window;
                     bool visible = desktopVisible && (!fullscreenOnMonitor ||
-                        ShouldReveal(fullscreenMonitor, window));
-                    SetBarVisible(window, visible, animate, fullscreenOnMonitor);
+                        AutoHideActive(window));
+                    SetBarVisible(window, visible, animate && !AutoHideActive(window), fullscreenOnMonitor);
                 }
                 return true;
             }, IntPtr.Zero);
@@ -397,15 +387,14 @@ internal static class WatchVirtualDesktop
 
                 else if (fullscreenBar != IntPtr.Zero && previousDesktop == true)
                 {
-                    // Each widget runs a watcher. Sample only settled window bounds,
-                    // never another watcher's partially completed slide.
+                    // Each widget runs a watcher. Serialize Alt+Esc changes with fullscreen transitions.
                     try { barLock.WaitOne(); }
                     catch (AbandonedMutexException) { }
                     try
                     {
                         if (fullscreenMonitor != IntPtr.Zero &&
                             MonitorFromWindow(fullscreenBar, 0) == fullscreenMonitor)
-                            SetBarVisible(fullscreenBar, ShouldReveal(fullscreenMonitor, fullscreenBar), true, true);
+                            SetBarVisible(fullscreenBar, AutoHideActive(fullscreenBar), false, true);
                     }
                     finally { barLock.ReleaseMutex(); }
                 }
