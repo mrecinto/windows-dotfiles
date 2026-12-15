@@ -70,7 +70,8 @@ function workspaceName(label, prefix = side()) {
   return numbered.includes(label) ? prefix + label : label;
 }
 
-const cycleCommand = `shell-exec "${paths.cycle.replaceAll('\\', '/')}"`;
+const cyclePath = paths.cycle.replaceAll('\\', '/');
+const cycleCommand = /\s/.test(cyclePath) ? `shell-exec "${cyclePath}"` : `shell-exec ${cyclePath}`;
 const plus = get('new-workspace');
 
 let desktopWatcher;

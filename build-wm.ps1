@@ -47,6 +47,10 @@ function Get-SlotBindings([string]$Modifier, [string]$Option) {
 $yaml = $yaml.Replace('@NUMBERED_WORKSPACES@', ($numbered -join "`n"))
 $yaml = $yaml.Replace('@SEND_BINDINGS@', ((Get-SlotBindings 'shift' '--send ') -join "`n"))
 $yaml = $yaml.Replace('@MOVE_BINDINGS@', ((Get-SlotBindings 'control' '') -join "`n"))
+# GlazeWM rejects a quoted executable token with no internal spaces.
+if ($config -notmatch '\s') {
+    $yaml = $yaml -replace '"(@CONFIG@/[^"]+\.exe)"', '$1'
+}
 $yaml = $yaml.Replace('@CONFIG@', $config.Replace('\','/').Replace("'", "''"))
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $stage = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))
