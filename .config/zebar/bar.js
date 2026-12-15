@@ -2,6 +2,8 @@ import * as zebar from 'https://esm.sh/zebar@3.3.1?bundle';
 
 import { paths } from './paths.js';
 
+// Milliseconds. The native watcher shares the drag threshold for interrupted moves.
+const mouse = { menuOpen: 55, menuClose: 120, dragHover: 350, emptyFocus: 60 };
 const get = id => document.getElementById(id);
 const automaticSlots = Array.from({ length: 10 }, (_, index) => String(index + 1));
 const numbered = ['0', ...automaticSlots];
@@ -43,12 +45,12 @@ function setSpecialDisplayed(displayed) {
 specialGroup.addEventListener('pointerenter', event => {
   window.clearTimeout(specialTimer);
   if (event.pointerType !== 'mouse' || event.buttons || !specialMenu.hidden) return;
-  specialTimer = window.setTimeout(() => showSpecial(true), 140);
+  specialTimer = window.setTimeout(() => showSpecial(true), mouse.menuOpen);
 });
 specialGroup.addEventListener('pointerleave', () => {
   window.clearTimeout(specialTimer);
   if (!specialDisplayed && !specialPinned && !specialMenu.hidden)
-    specialTimer = window.setTimeout(() => showSpecial(false), 180);
+    specialTimer = window.setTimeout(() => showSpecial(false), mouse.menuClose);
 });
 specialToggle.addEventListener('click', () => {
   if (specialDisplayed) return activateWorkspace(specialDisplayed);
@@ -72,6 +74,7 @@ const cycleCommand = `shell-exec "${paths.cycle.replaceAll('\\', '/')}"`;
 const plus = get('new-workspace');
 
 let desktopWatcher;
+let activation = 0;
 function launchWorkspaceHelper(action, value) {
   const option = action === 'new' ? '--new-workspace' : '--special';
   return providers.outputMap.glazewm?.runCommand(`${cycleCommand} ${option} ${value}`);
@@ -89,7 +92,10 @@ async function sendWorkspaceRequest(action, value) {
   return launchWorkspaceHelper(action, value);
 }
 
-plus.addEventListener('click', () => sendWorkspaceRequest('new', side()));
+plus.addEventListener('click', () => {
+  activation++;
+  return sendWorkspaceRequest('new', side());
+});
 
 document.addEventListener('keydown', event => {
   if (!specialDisplayed && event.key === 'Escape' && (!specialMenu.hidden || specialGroup.matches(':hover'))) {
@@ -103,20 +109,25 @@ document.addEventListener('click', event => {
 });
 
 async function activateWorkspace(name) {
+  const request = ++activation;
   const wm = providers.outputMap.glazewm;
   if (!wm) return;
-  const focus = `focus --workspace ${workspaceName(name)}`;
-  if (!special.includes(name)) return wm.runCommand(focus);
+  if (!special.includes(name)) return wm.runCommand(`focus --workspace ${workspaceName(name)}`);
 
-  // Repeating the active letter returns to its origin on the focused monitor.
-  if (name === specialDisplayed && wm.currentMonitor?.id !== wm.focusedMonitor?.id)
-    await wm.runCommand(focus);
+  const monitor = wm.currentMonitor;
+  if (monitor && monitor.id !== wm.focusedMonitor?.id) {
+    // A click can beat hover focus when crossing monitors. Target the bar clicked.
+    const displayed = wm.allWorkspaces.find(w => w.parentId === monitor.id && w.isDisplayed);
+    if (displayed) await wm.runCommand(`focus --workspace ${displayed.name}`);
+    if (request !== activation) return;
+  }
   return sendWorkspaceRequest('special', name);
 }
 
 function makeButton(name, parent, label = name) {
   const button = document.createElement('button');
   button.hidden = numbered.includes(name);
+  button.dataset.workspaceLabel = name;
   button.textContent = label;
   button.setAttribute('aria-label', `Workspace ${name}`);
   button.addEventListener('click', () => activateWorkspace(name));
@@ -165,26 +176,34 @@ strip.addEventListener('pointerdown', event => {
   if (event.button !== 0 || !event.isPrimary || reorder) return;
   suppressClick = false;
   if (savingOrder) return;
-  const names = automaticSlots.filter(name => !buttons.get(name).hidden);
-  const tabs = names.map(name => buttons.get(name));
-  const from = tabs.indexOf(event.target);
-  if (from < 0) return;
-  const key = workspaceName(names[from]);
-  const workspace = providers.outputMap.glazewm?.allWorkspaces.find(w => w.name === key);
-  if (!workspace) return;
+  const id = event.target.dataset.workspaceId;
+  if (!id || event.target === buttons.get('0')) return;
   event.target.setPointerCapture(event.pointerId);
-  reorder = {
-    pointer: event.pointerId, id: workspace.id, from, to: from, start: event.clientX,
-    names, tabs, slots: tabs.map(tab => tab.getBoundingClientRect()), active: false,
-  };
+  reorder = { pointer: event.pointerId, id, button: event.target, start: event.clientX };
 });
 
 function previewOrder(event) {
   const drag = reorder;
   if (!drag || event.pointerId !== drag.pointer) return;
   const dx = event.clientX - drag.start;
-  if (!drag.active && Math.abs(dx) < 5) return;
-  drag.active = suppressClick = true;
+  if (!drag.active) {
+    if (Math.abs(dx) < 5) return;
+    // A normal click never measures the strip or mutates drag styles.
+    const names = automaticSlots.filter(name => !buttons.get(name).hidden);
+    const tabs = names.map(name => buttons.get(name));
+    const from = tabs.indexOf(drag.button);
+    if (from < 0 || drag.button.dataset.workspaceId !== drag.id) {
+      suppressClick = true;
+      void finishOrder(false);
+      return;
+    }
+    drag.active = suppressClick = true;
+    drag.names = names;
+    drag.tabs = tabs;
+    drag.from = from;
+    drag.slots = tabs.map(tab => tab.getBoundingClientRect());
+    strip.classList.add('reordering');
+  }
   const { from, slots, tabs } = drag;
   const first = slots[0], last = slots[slots.length - 1];
   const inside = event.clientX >= first.left && event.clientX <= last.right &&
@@ -196,7 +215,6 @@ function previewOrder(event) {
     while (to > 0 && x <= slots[to - 1].right) to--;
   }
   drag.to = to;
-  strip.classList.add('reordering');
   const gap = slots.length > 1 ? slots[1].left - slots[0].right : 0;
   tabs.forEach((tab, index) => {
     tab.classList.toggle('dragging', index === from);
@@ -212,9 +230,10 @@ function previewOrder(event) {
 
 async function finishOrder(commit, transfer = false) {
   if (!reorder) return;
-  const { from, to, pointer, id, names, tabs } = reorder;
+  const { from, to, pointer, id, names, tabs, button, active } = reorder;
   reorder = null;
-  if (tabs[from].hasPointerCapture(pointer)) tabs[from].releasePointerCapture(pointer);
+  if (button.hasPointerCapture(pointer)) button.releasePointerCapture(pointer);
+  if (!active) return;
   strip.classList.remove('reordering');
   for (const tab of tabs) {
     tab.classList.remove('dragging');
@@ -239,6 +258,7 @@ strip.addEventListener('pointermove', previewOrder);
 strip.addEventListener('pointerup', event => {
   if (event.pointerId !== reorder?.pointer) return;
   previewOrder(event);
+  if (!reorder) return;
   // Pointer capture continues on the other display. The helper checks the
   // physical cursor against the destination bar before moving the workspace.
   const outside = event.clientX < 0 || event.clientX >= window.innerWidth ||
@@ -458,8 +478,12 @@ function render() {
       }
       const hidden = numbered.includes(name) && !windows.length &&
         !workspace?.isDisplayed && !workspace?.hasFocus && glazewm.focusedWorkspace?.name !== key;
-      // A changed strip invalidates the button positions captured at drag start.
-      if (button.hidden !== hidden && reorder) void finishOrder(false);
+      // Cancel pending presses too if the original tab changed identity.
+      if (reorder && ((reorder.active && button.hidden !== hidden) ||
+          (button === reorder.button && (hidden || workspace?.id !== reorder.id)))) {
+        suppressClick = true;
+        void finishOrder(false);
+      }
       if (button.hidden !== hidden) button.hidden = hidden;
       const badges = workspaceBadges(windows, glazewm.focusedContainer?.id, tray, liveIds);
       button.classList.toggle('attention', badges.size > 0);
@@ -628,19 +652,19 @@ async function followVirtualDesktop() {
     const hadWorkspace = Boolean(previousWorkspace);
     previousWorkspace = workspace.id;
     window.clearTimeout(pendingFocus);
-    if (!hadWorkspace || state.currentMonitor?.id !== state.focusedMonitor?.id) return;
+    if (!hadWorkspace || state.currentMonitor?.id !== state.focusedMonitor?.id || hasOpenWindow(workspace)) return;
 
     // Wait for GlazeWM to finish showing the destination workspace's windows.
     pendingFocus = window.setTimeout(() => {
       const latest = providers.outputMap.glazewm;
       const monitor = latest?.focusedMonitor;
       const target = latest?.focusedWorkspace;
-      if (!monitor || target?.id !== workspace.id || hasOpenWindow(target)) return;
+      if (!monitor || latest.currentMonitor?.id !== monitor.id || target?.id !== workspace.id || hasOpenWindow(target)) return;
       const x = Math.round(monitor.x + monitor.width / 2);
       const y = Math.round(monitor.y + monitor.height / 2);
       Promise.resolve(watcher.write(`focus ${x} ${y}\n`))
         .catch(error => console.warn('Fullscreen focus:', error));
-    }, 120);
+    }, mouse.emptyFocus);
   });
 
   window.addEventListener('pagehide', () => {
@@ -655,7 +679,7 @@ async function watchAutoHide() {
   const { x, y } = await widget.tauriWindow.outerPosition();
   const watcher = await zebar.shellSpawn(
     paths.hide,
-    ['--watch', String(x + 1), String(y + 1)],
+    ['--watch', String(x + 1), String(y + 1), String(mouse.dragHover)],
   );
   const bar = document.querySelector('.bar');
   function setState(state) {
@@ -684,7 +708,7 @@ async function watchAutoHide() {
     if (name !== hoverName) {
       hoverName = name;
       hoverSince = performance.now();
-    } else if (name && performance.now() - hoverSince >= 1000) {
+    } else if (name && performance.now() - hoverSince >= mouse.dragHover) {
       hoverSince = Infinity;
       // Carry a whole window with us. OLE content stays in the source app.
       if (moving) void moveWindow(moving, name, true);
@@ -722,27 +746,28 @@ async function watchAutoHide() {
 
   async function moveWindow(dragged, name, follow = false) {
     // Match --stash while targeting the dragged window even if focus changed.
-    const command = (...args) => windowCommand(dragged.id, ...args);
+    const command = async (...args) => {
+      const result = await windowCommand(dragged.id, ...args);
+      if (result.code) throw new Error(result.stderr || args[0] + ' failed');
+    };
     const leavingSpecial = numbered.includes(name) &&
       providers.outputMap.glazewm?.allWorkspaces.some(w =>
         special.includes(w.name) && findWindow(w, Number(dragged.handle)));
     const transfer = { handle: Number(dragged.handle), interrupted: false };
     if (follow) following = transfer;
     if (leavingSpecial && follow) {
+      window.clearTimeout(pendingTiles.get(transfer.handle)?.timer);
       const timer = window.setTimeout(() => pendingTiles.delete(transfer.handle), 60000);
       pendingTiles.set(transfer.handle, { id: dragged.id, timer });
     }
     try {
-      const result = await command('move', '--workspace', workspaceName(name));
-      if (result.code) throw new Error(result.stderr || 'Move failed');
+      const destination = workspaceName(name);
+      await command('move', '--workspace', destination);
       if (follow) {
         // A native move ending during the switch can retile the window back
         // on the source. Let GlazeWM finish before reapplying the move.
         await new Promise(resolve => window.setTimeout(resolve, 120));
-        if (transfer.interrupted) {
-          const retry = await command('move', '--workspace', workspaceName(name));
-          if (retry.code) throw new Error(retry.stderr || 'Move failed');
-        }
+        if (transfer.interrupted) await command('move', '--workspace', destination);
       }
       if (special.includes(name)) {
         await command('set-floating', '--centered');
@@ -755,6 +780,11 @@ async function watchAutoHide() {
         await providers.outputMap.glazewm?.runCommand(`focus --container-id ${dragged.id}`);
       }
     } catch (error) {
+      const pending = pendingTiles.get(transfer.handle);
+      if (pending?.id === dragged.id) {
+        window.clearTimeout(pending.timer);
+        pendingTiles.delete(transfer.handle);
+      }
       console.warn('Workspace drop:', error);
     } finally {
       if (following === transfer) following = undefined;
@@ -828,11 +858,11 @@ async function watchAutoHide() {
     }
     const name = target === plus
       ? automaticSlots.find(id => buttons.get(id).hidden)
-      : [...buttons.keys()].find(id => buttons.get(id) === target);
+      : target?.dataset.workspaceLabel;
     const workspaces = providers.outputMap.glazewm?.allWorkspaces ?? [];
     let source;
     let dragged;
-    if (name) {
+    if (name && !(content && preview)) {
       for (source of workspaces) {
         dragged = findWindow(source, Number(handle));
         if (dragged) break;

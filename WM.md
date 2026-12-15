@@ -20,3 +20,9 @@ The layout still uses two monitor bindings, L and R. The special overlay follows
 - Run `node tests/bar.mjs` after building to exercise simulated widget events and generated permissions.
 - With GlazeWM running, run `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\tests\probe.ps1` to check shortcut mappings and monitor assignments and time read-only queries.
 - For a live check, switch rapidly on each display, pause and resume, drag a tab across displays, and open and dismiss a special overlay over a game. Check that the fullscreen top edge only reveals the bar in Alt+Esc auto-hide mode.
+
+## Mouse response
+
+The mouse settings at the top of `.config/zebar/bar.js` control menu delays, drag-hover switching and the empty-desktop focus check in milliseconds. The widget passes the drag delay to its native watcher. Rebuild the pack and helpers together when updating from the older watcher protocol.
+
+A numbered click sends focus on click release. Pressing alone leaves the workspace unchanged so you can still drag to reorder. Hovering while dragging switches once per target. Crossing monitors before selecting a special tab focuses the clicked display first.

@@ -90,6 +90,7 @@ internal static class HideBar
     {
         SetProcessDpiAwarenessContext(new IntPtr(-4));
         Point point;
+        int dragHover;
         if (args.Length == 0 && GetCursorPos(out point))
         {
             var bar = FindBar(point);
@@ -100,11 +101,12 @@ internal static class HideBar
         }
         else if (args.Length > 1 && args[0] == "--icons")
             ServeIcons(args);
-        else if (args.Length == 3 && args[0] == "--watch" &&
+        else if (args.Length == 4 && args[0] == "--watch" &&
+            int.TryParse(args[3], out dragHover) && dragHover > 0 &&
             int.TryParse(args[1], out point.X) && int.TryParse(args[2], out point.Y))
         {
             var bar = FindBar(point);
-            if (bar != IntPtr.Zero) Watch(bar);
+            if (bar != IntPtr.Zero) Watch(bar, dragHover);
         }
     }
 
@@ -129,7 +131,7 @@ internal static class HideBar
             rect.Right - rect.Left, height, noZOrder | noActivate);
     }
 
-    private static void Watch(IntPtr bar)
+    private static void Watch(IntPtr bar, int dragHover)
     {
         uint processId;
         GetWindowThreadProcessId(bar, out processId);
@@ -138,7 +140,7 @@ internal static class HideBar
         {
             if (!created) return;
             AlignDockedBar(bar);
-            var eventThread = new Thread(() => WatchWindowEvents(bar)) { IsBackground = true };
+            var eventThread = new Thread(() => WatchWindowEvents(bar, dragHover)) { IsBackground = true };
             eventThread.Start();
             new Thread(WatchAppearance) { IsBackground = true }.Start();
             // Recheck once after the shell finishes docking both monitors.
@@ -321,7 +323,7 @@ internal static class HideBar
         }
     }
 
-    private static void WatchWindowEvents(IntPtr bar)
+    private static void WatchWindowEvents(IntPtr bar, int dragHover)
     {
         const uint captureStart = 8, captureEnd = 9, moveStart = 10, moveEnd = 11;
         var oleCapture = IntPtr.Zero;
@@ -402,7 +404,7 @@ internal static class HideBar
                 else if (hovering && oleCapture == IntPtr.Zero && GetAsyncKeyState(27) >= 0)
                 {
                     Notify("interrupted " + moving.ToInt64());
-                    if (overBar.ElapsedMilliseconds >= 1000 && GetForegroundWindow() != moving)
+                    if (overBar.ElapsedMilliseconds >= dragHover && GetForegroundWindow() != moving)
                         ResumeMove(moving);
                 }
                 if (hovering) Notify("leave");

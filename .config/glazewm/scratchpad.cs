@@ -415,7 +415,8 @@ internal static partial class CycleWindows
             {
                 while (true)
                 {
-                    await Task.Delay(35, token).ConfigureAwait(false);
+                    // Keep hover responsive while active and back off when shortcuts are paused.
+                    await Task.Delay(workspaceInputEnabled ? 16 : 100, token).ConfigureAwait(false);
                     Point position;
                     if (!GetPhysicalCursorPos(out position)) continue;
                     var moved = position.X != previousPosition.X || position.Y != previousPosition.Y;
@@ -664,9 +665,8 @@ internal static partial class CycleWindows
         try
         {
             WithScratchpadConnection((socket, token) => WithWorkspaceLock(() => OpenAvailableWorkspace(socket, token, side)));
-            // Allow Alt+C to finish and let the empty
-            // desktop focus handler in Zebar to settle before opening Start.
-            Thread.Sleep(220);
+            // Leave time for Zebar's empty-desktop focus check before opening Start.
+            Thread.Sleep(120);
             for (int i = 0; i < 200 && GetAsyncKeyState(0x12) < 0; i++) Thread.Sleep(10);
             if (GetAsyncKeyState(0x12) < 0) return;
             // Send a standalone left Windows key with its extended scan code.
@@ -739,19 +739,23 @@ internal static partial class CycleWindows
         var switched = false;
         var revision = 0;
         string requestedAfterClose = null;
-        Action restoreWorkspace = () =>
-        {
-            if (!switched) return;
-            RestoreScratchpadOrigin(originDisplay, originId, origin, name);
-            switched = false;
-        };
-
+        // Only the UI thread uses this connection. The event listener has its own.
+        using (var commands = new CommandSession())
         using (var events = new ClientWebSocket())
         using (var stopEvents = new CancellationTokenSource())
         {
+            Action restoreWorkspace = () =>
+            {
+                if (!switched || backdrop.WorkspaceReplaced) return;
+                commands.Run(CancellationToken.None, (socket, token) =>
+                    RestoreScratchpadOrigin(socket, token, ScratchpadMonitors(socket, token),
+                        originDisplay, originId, origin, name));
+                switched = false;
+            };
+
             try
             {
-                WithScratchpadConnection((socket, token) =>
+                commands.Run(CancellationToken.None, (socket, token) =>
                 {
                     var monitors = ScratchpadMonitors(socket, token);
                     var monitor = monitors.FirstOrDefault(item => Equals(item["hasFocus"], true));
@@ -780,8 +784,7 @@ internal static partial class CycleWindows
                     var frames = liveBackdrop ? VisibleWorkspaceFrames(displayed, game, bounds) : new Rectangle[0];
                     var display = new IntPtr(Convert.ToInt64(monitor["handle"]));
                     backdrop = new ScratchpadBackdrop(bounds, liveBackdrop, display, frames);
-                    backdrop.TrackScratchpadWindows(name, windows);
-                    backdrop.PresentWorkspaceBackdrop();
+                    backdrop.TrackScratchpadWindows(name, windows, true);
                     // Paint the captured workspace before GlazeWM hides the real windows.
                     backdrop.Show();
                     backdrop.Update();
@@ -799,7 +802,7 @@ internal static partial class CycleWindows
                     try
                     {
                         var close = false;
-                        WithScratchpadConnection((socket, token) =>
+                        commands.Run(CancellationToken.None, (socket, token) =>
                         {
                             var monitors = ScratchpadMonitors(socket, token);
                             var monitor = monitors.FirstOrDefault(item => Equals(item["hasFocus"], true));
@@ -810,6 +813,9 @@ internal static partial class CycleWindows
                             }
                             else if (requested == name)
                             {
+                                // Toggling the same tab already supplied a fresh snapshot.
+                                RestoreScratchpadOrigin(socket, token, monitors, originDisplay, originId, origin, name);
+                                switched = false;
                                 close = true;
                             }
                             else
@@ -916,24 +922,21 @@ internal static partial class CycleWindows
         catch (Exception error) { LogScratchpadError(error); }
     }
 
-    private static void RestoreScratchpadOrigin(string display, string originId, string origin, string name)
+    private static void RestoreScratchpadOrigin(ClientWebSocket socket, CancellationToken token,
+        Dictionary<string, object>[] monitors, string display, string originId, string origin, string name)
     {
-        WithScratchpadConnection((socket, token) =>
-        {
-            var monitors = ScratchpadMonitors(socket, token);
-            var monitor = monitors.FirstOrDefault(item => Equals(item["deviceName"], display));
-            var scratchpad = monitor == null ? null : WorkspaceOnMonitor(monitor, name);
-            if (scratchpad == null || !Equals(scratchpad["isDisplayed"], true)) return;
+        var monitor = monitors.FirstOrDefault(item => Equals(item["deviceName"], display));
+        var scratchpad = monitor == null ? null : WorkspaceOnMonitor(monitor, name);
+        if (scratchpad == null || !Equals(scratchpad["isDisplayed"], true)) return;
 
-            var otherMonitor = monitors.FirstOrDefault(item => item != monitor && Equals(item["hasFocus"], true));
-            var otherWorkspace = otherMonitor == null ? null : ScratchpadChildren(otherMonitor)
-                .FirstOrDefault(workspace => Equals(workspace["isDisplayed"], true));
-            var previous = ScratchpadChildren(monitor).FirstOrDefault(w => Equals(w["id"], originId));
-            if (previous != null) origin = (string)previous["name"];
-            Request(socket, token, "command focus --workspace " + origin);
-            if (otherWorkspace != null)
-                Request(socket, token, "command focus --workspace " + (string)otherWorkspace["name"]);
-        });
+        var otherMonitor = monitors.FirstOrDefault(item => item != monitor && Equals(item["hasFocus"], true));
+        var otherWorkspace = otherMonitor == null ? null : ScratchpadChildren(otherMonitor)
+            .FirstOrDefault(workspace => Equals(workspace["isDisplayed"], true));
+        var previous = ScratchpadChildren(monitor).FirstOrDefault(w => Equals(w["id"], originId));
+        if (previous != null) origin = (string)previous["name"];
+        Request(socket, token, "command focus --workspace " + origin);
+        if (otherWorkspace != null)
+            Request(socket, token, "command focus --workspace " + (string)otherWorkspace["name"]);
     }
 
     private static async Task WatchScratchpad(ClientWebSocket events, CancellationToken token,
@@ -970,6 +973,9 @@ internal static partial class CycleWindows
                     if (backdrop.IsDisposed || revision() != observedRevision) return;
                     if (workspace == null || !Equals(workspace["isDisplayed"], true))
                     {
+                        // The new workspace is already displayed. Do not query or
+                        // restore the old origin when closing over a numbered tab.
+                        backdrop.WorkspaceReplaced = true;
                         backdrop.Close();
                         return;
                     }
@@ -1049,6 +1055,7 @@ internal static partial class CycleWindows
         private readonly System.Windows.Forms.Timer stackTimer = new System.Windows.Forms.Timer { Interval = 50 };
         private string workspaceName;
         private HashSet<IntPtr> scratchWindows = new HashSet<IntPtr>();
+        public bool WorkspaceReplaced { get; set; }
         public event Action<string> WorkspaceRequested;
         public event Action DismissRequested;
 
@@ -1159,18 +1166,19 @@ internal static partial class CycleWindows
             }
         }
 
-        public void TrackScratchpadWindows(string name, List<Dictionary<string, object>> windows)
+        public void TrackScratchpadWindows(string name, List<Dictionary<string, object>> windows, bool initial = false)
         {
             var handles = new HashSet<IntPtr>(
                 windows.Select(window => new IntPtr(Convert.ToInt64(window["handle"]))));
             if (workspaceName == name && scratchWindows.SetEquals(handles)) return;
 
-            var redraw = workspaceName != name || (scratchWindows.Count == 0) != (handles.Count == 0);
+            // Only the empty-state label depends on the workspace name.
+            var redraw = scratchWindows.Count == 0 || handles.Count == 0;
             workspaceName = name;
             scratchWindows = handles;
             if (redraw)
             {
-                if (compositeBackdrop && IsHandleCreated)
+                if (compositeBackdrop && (initial || IsHandleCreated))
                     PresentWorkspaceBackdrop();
                 else
                     Invalidate();

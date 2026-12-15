@@ -12,16 +12,23 @@ for (const file of [paths.theme, paths.wallpaper]) {
   assert(allowed('powershell.exe', args));
   assert(!allowed('powershell.exe', args + ' -Unexpected'));
 }
-assert(allowed(paths.hide, '--watch -100 42'));
+assert(!allowed(paths.hide, '--watch -100 42 0'));
 assert(allowed(paths.desktop, ''));
 assert(!allowed(paths.hide, '--icons -1'));
 
+let reads = 0;
 class Element {
   dataset = {};
-  classList = { toggle() {}, contains() { return false; } };
+  style = { removeProperty() {} };
+  setPointerCapture(pointer) { this.pointer = pointer; }
+  hasPointerCapture(pointer) { return pointer === this.pointer; }
+  releasePointerCapture() { this.pointer = null; }
+  getBoundingClientRect() { reads++; return { left: 0, right: 30, width: 30 }; }
+  classList = { add() {}, remove() {}, toggle() {}, contains() { return false; } };
   events = {};
   children = [];
   addEventListener(type, listener) { this.events[type] = listener; }
+  contains(item) { return this.children.includes(item); }
   append(item) { this.children.push(item); }
   getAttribute(name) { return this[name]; }
   setAttribute(name, value) { this[name] = value; }
@@ -41,6 +48,8 @@ const watcher = {
   onExit(fn) { this.exit = fn; },
   onStdout(fn) { this.receive = fn; },
 };
+const dragWatcher = { ...watcher };
+let now = 0;
 const wm = {
   currentMonitor: { id: 'right', x: -100 },
   focusedMonitor: { id: 'right' },
@@ -50,19 +59,42 @@ const wm = {
 const providers = { outputMap: { glazewm: wm }, onOutput: fn => updates.push(fn) };
 const zebar = {
   createProviderGroup: () => providers,
-  currentWidget: () => ({ isPreview: true }),
-  shellSpawn: async () => watcher,
+  currentWidget: () => ({ tauriWindow: { outerPosition: () => ({ x: 0, y: 0 }) } }),
+  shellSpawn: async program => program === paths.desktop ? watcher : dragWatcher,
   shellExec: () => new Promise(() => {}),
 };
 class Observer { observe() {} }
+const timers = new Map();
 const context = vm.createContext({
-  document, paths, zebar, console, MutationObserver: Observer, ResizeObserver: Observer,
+  document, paths, zebar, console, devicePixelRatio: 1, performance: { now: () => now },
+  MutationObserver: Observer, ResizeObserver: Observer,
   requestAnimationFrame: fn => frames.push(fn),
-  window: { addEventListener() {}, setTimeout() {}, clearTimeout() {}, setInterval() {} },
+  window: {
+    innerWidth: 900, innerHeight: 36, addEventListener() {}, setInterval() {},
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
+  },
 });
 vm.runInContext(read('bar.js').replace(/^import .*$/gm, ''), context);
 await new Promise(resolve => setImmediate(resolve));
 const click = label => vm.runInContext(`buttons.get('${label}').events.click()`, context);
+const mouse = vm.runInContext('mouse', context);
+assert(allowed(paths.hide, '--watch -100 42 ' + mouse.dragHover));
+const strip = elements.get('workspaces');
+const target = strip.children[1];
+const pointer = { target, pointerId: 1, isPrimary: true, button: 0, clientX: 10, clientY: 12 };
+strip.events.pointerdown(pointer);
+strip.events.pointerup(pointer);
+assert.equal(reads, 0);
+assert.equal(target.pointer, null);
+strip.events.pointerdown(pointer);
+strip.events.pointermove({ ...pointer, clientX: 20 });
+assert.equal(reads, 1);
+strip.events.pointercancel(pointer);
+assert.equal(target.pointer, null);
+assert.equal(commands.length, 0);
+strip.events.pointerdown(pointer);
+strip.events.pointerup(pointer);
 await click('1');
 assert.equal(commands.pop(), 'focus --workspace R1');
 await click('A');
@@ -73,6 +105,48 @@ watcher.receive('fallback special A');
 assert.match(commands.pop(), /--special A$/);
 watcher.receive('fallback special INVALID');
 assert.equal(commands.length, 0);
+const group = elements.get('special-group');
+elements.get('special-workspaces').hidden = true;
+group.events.pointerenter({ pointerType: 'mouse', buttons: 0 });
+assert([...timers.values()].includes(mouse.menuOpen));
+group.events.pointerleave();
+assert(![...timers.values()].includes(mouse.menuOpen));
+wm.focusedMonitor = { id: 'left' };
+await click('S');
+assert.equal(commands.pop(), 'focus --workspace R1');
+assert.equal(writes.pop(), 'special S\n');
+// A newer numbered click supersedes a special request waiting for monitor focus.
+const stale = click('A');
+await click('1');
+await stale;
+assert.equal(writes.length, 0);
+assert.deepEqual(commands.splice(0), ['focus --workspace R1', 'focus --workspace R1']);
+wm.focusedMonitor = wm.currentMonitor;
+document.elementFromPoint = () => strip.children[2];
+dragWatcher.receive('olestart 123');
+const hover = () => dragWatcher.receive('oledrag 123 40 12');
+hover();
+now += mouse.dragHover - 1;
+hover();
+assert.equal(commands.length, 0);
+dragWatcher.receive('leave');
+now += mouse.dragHover;
+hover();
+assert.equal(commands.length, 0);
+now += mouse.dragHover;
+hover();
+hover();
+assert.deepEqual(commands.splice(0), ['focus --workspace R2']);
+dragWatcher.receive('leave');
+wm.allWorkspaces[0].isDisplayed = false;
+wm.allWorkspaces.push({ name: 'S', id: 's', parentId: 'right', isDisplayed: true });
+updates.forEach(fn => fn());
+frames.pop()();
+await click('D');
+assert.equal(writes.pop(), 'special D\n');
+await Promise.all([click('1'), click('2'), click('10')]);
+assert.deepEqual(commands.splice(0), ['focus --workspace R1', 'focus --workspace R2', 'focus --workspace R10']);
+assert.equal(writes.length, 0);
 wm.currentMonitor = { id: 'left', x: 0 };
 for (let i = 0; i < 20; i++) updates.forEach(fn => fn());
 assert.equal(frames.length, 1);

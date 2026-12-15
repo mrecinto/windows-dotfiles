@@ -137,7 +137,7 @@ internal static partial class CycleWindows
         {
             if (MonitorFromWindow(window, 2) != monitor ||
                 GetWindowText(window, title, title.Capacity) == 0 ||
-                title.ToString() != "Zebar - wallpaper-bar / bar") return true;
+                title.ToString() != WorkspaceProtocol.BarTitle) return true;
             result = window;
             return false;
         }, IntPtr.Zero);
