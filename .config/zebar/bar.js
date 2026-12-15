@@ -52,7 +52,24 @@ specialGroup.addEventListener('pointerleave', () => {
   if (!specialDisplayed && !specialPinned && !specialMenu.hidden)
     specialTimer = window.setTimeout(() => showSpecial(false), mouse.menuClose);
 });
-specialToggle.addEventListener('click', () => {
+// A special tab cannot be reordered. Begin switching during the press and
+// consume only the matching mouse click. Touch and keyboard still use click.
+function onSpecialPress(button, action) {
+  let pressed = false;
+  button.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || !event.isPrimary) return;
+    pressed = event.pointerType === 'mouse';
+    if (pressed) return action();
+  });
+  button.addEventListener('pointercancel', () => { pressed = false; });
+  button.addEventListener('click', event => {
+    const skip = pressed && event?.detail > 0;
+    pressed = false;
+    if (!skip) return action();
+  });
+}
+
+onSpecialPress(specialToggle, () => {
   if (specialDisplayed) return activateWorkspace(specialDisplayed);
   specialPinned = !specialPinned;
   showSpecial();
@@ -131,7 +148,9 @@ function makeButton(name, parent, label = name) {
   button.dataset.workspaceLabel = name;
   button.textContent = label;
   button.setAttribute('aria-label', `Workspace ${name}`);
-  button.addEventListener('click', () => activateWorkspace(name));
+  const select = () => activateWorkspace(name);
+  if (special.includes(name)) onSpecialPress(button, select);
+  else button.addEventListener('click', select);
   parent.append(button);
   return button;
 }

@@ -79,6 +79,11 @@ button.focused {
   border-color: var(--surface-tint);
   font-weight: bold;
 }
+/* Acknowledge the press immediately, even before GlazeWM reports focus. */
+#special-workspaces button:active, #special:active {
+  background: var(--primary);
+  color: var(--on-primary);
+}
 button:hover, button:focus-visible { border-color: var(--surface-tint); }
 @keyframes workspace-attention {
   50% { background-color: var(--error); color: var(--background); }

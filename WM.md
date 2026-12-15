@@ -25,4 +25,7 @@ The layout still uses two monitor bindings, L and R. The special overlay follows
 
 The mouse settings at the top of `.config/zebar/bar.js` control menu delays, drag-hover switching and the empty-desktop focus check in milliseconds. The widget passes the drag delay to its native watcher. Rebuild the pack and helpers together when updating from the older watcher protocol.
 
-A numbered click sends focus on click release. Pressing alone leaves the workspace unchanged so you can still drag to reorder. Hovering while dragging switches once per target. Crossing monitors before selecting a special tab focuses the clicked display first.
+A left mouse press on a special tab or its toggle acts immediately. Dragging away after pressing does not cancel the action. Touch and keyboard activation use click, as do numbered tabs so you can still drag to reorder. Hovering while dragging switches once per target. Crossing monitors before selecting a special tab focuses the clicked display first.
+
+
+Use `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\tests\probe.ps1 -Backdrop` to time desktop snapshot preparation, offscreen painting and compositor synchronization. This optional test captures the primary display in memory, saves no images and does not switch workspaces. The timings exclude Zebar dispatch, GlazeWM switching and physical display latency.

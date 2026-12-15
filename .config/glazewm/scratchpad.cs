@@ -103,9 +103,12 @@ internal static partial class CycleWindows
             try
             {
                 var rowBytes = bitmap.Width * 4;
-                for (var y = 0; y < bitmap.Height; y++)
-                    CopyBitmapPixels(IntPtr.Add(pixels, y * rowBytes), IntPtr.Add(data.Scan0, y * data.Stride),
-                        new UIntPtr((uint)rowBytes));
+                if (data.Stride == rowBytes)
+                    CopyBitmapPixels(pixels, data.Scan0, new UIntPtr(checked((uint)(rowBytes * bitmap.Height))));
+                else
+                    for (var y = 0; y < bitmap.Height; y++)
+                        CopyBitmapPixels(IntPtr.Add(pixels, y * rowBytes), IntPtr.Add(data.Scan0, y * data.Stride),
+                            new UIntPtr((uint)rowBytes));
             }
             finally { bitmap.UnlockBits(data); }
 
@@ -1048,8 +1051,81 @@ internal static partial class CycleWindows
         Request(socket, token, "command --id " + Guid.Parse((string)subject["id"]) + " " + command);
     }
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetDC(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern int ReleaseDC(IntPtr window, IntPtr dc);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int width, int height);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool BitBlt(IntPtr dest, int x, int y, int width, int height,
+        IntPtr source, int sourceX, int sourceY, uint operation);
+
+    [DllImport("msimg32.dll")]
+    private static extern bool AlphaBlend(IntPtr dest, int x, int y, int width, int height,
+        IntPtr source, int sourceX, int sourceY, int sourceWidth, int sourceHeight, LayeredWindowBlend blend);
+
+    // Keep the desktop snapshot in a display-compatible surface. The game overlay
+    // still needs a separate per-pixel alpha mask so its underlay can remain live.
+    private sealed class DesktopSnapshot : IDisposable
+    {
+        private const uint Black = 0x00000042;
+        private IntPtr dc, bitmap, previous;
+        private readonly Size size;
+
+        public DesktopSnapshot(Rectangle bounds)
+        {
+            size = bounds.Size;
+            var screen = GetDC(IntPtr.Zero);
+            if (screen == IntPtr.Zero) throw new InvalidOperationException("Desktop unavailable.");
+            try
+            {
+                dc = CreateCompatibleDC(screen);
+                bitmap = CreateCompatibleBitmap(screen, size.Width, size.Height);
+                if (dc == IntPtr.Zero || bitmap == IntPtr.Zero)
+                    throw new InvalidOperationException("Could not allocate the desktop snapshot.");
+                previous = SelectObject(dc, bitmap);
+                var blend = new LayeredWindowBlend { Opacity = 255 - BackdropDim };
+                if (previous == IntPtr.Zero || previous == new IntPtr(-1) ||
+                    !BitBlt(dc, 0, 0, size.Width, size.Height, IntPtr.Zero, 0, 0, Black) ||
+                    !AlphaBlend(dc, 0, 0, size.Width, size.Height, screen, bounds.X, bounds.Y,
+                        size.Width, size.Height, blend))
+                    throw new InvalidOperationException("Could not capture the desktop.");
+            }
+            catch { Dispose(); throw; }
+            finally { ReleaseDC(IntPtr.Zero, screen); }
+        }
+
+        public void Paint(Graphics graphics)
+        {
+            var target = graphics.GetHdc();
+            try
+            {
+                const uint copy = 0x00CC0020;
+                if (!BitBlt(target, 0, 0, size.Width, size.Height, dc, 0, 0, copy))
+                    BitBlt(target, 0, 0, size.Width, size.Height, IntPtr.Zero, 0, 0, Black);
+            }
+            finally { graphics.ReleaseHdc(target); }
+        }
+
+        public void Dispose()
+        {
+            if (previous != IntPtr.Zero && previous != new IntPtr(-1)) SelectObject(dc, previous);
+            if (dc != IntPtr.Zero) DeleteDC(dc);
+            if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
+            dc = bitmap = previous = IntPtr.Zero;
+        }
+    }
+
+    private const int BackdropDim = 140;
+
     private sealed class ScratchpadBackdrop : Form
     {
+        private readonly DesktopSnapshot desktop;
+        private readonly Rectangle barMask;
         private readonly Bitmap snapshot;
         private readonly bool compositeBackdrop;
         private readonly System.Windows.Forms.Timer stackTimer = new System.Windows.Forms.Timer { Interval = 50 };
@@ -1074,35 +1150,18 @@ internal static partial class CycleWindows
             }
             else
             {
-                snapshot = new Bitmap(bounds.Width, bounds.Height);
-                try
+                var zebar = FindZebarOnMonitor(display);
+                Rect barBounds;
+                if (zebar != IntPtr.Zero && GetWindowRect(zebar, out barBounds))
                 {
-                    using (var graphics = Graphics.FromImage(snapshot))
-                    {
-                        graphics.CopyFromScreen(bounds.Location, System.Drawing.Point.Empty, bounds.Size);
-                        using (var dim = new SolidBrush(Color.FromArgb(140, Color.Black)))
-                            graphics.FillRectangle(dim, 0, 0, bounds.Width, bounds.Height);
-                        var zebar = FindZebarOnMonitor(display);
-                        Rect barBounds;
-                        if (zebar != IntPtr.Zero && GetWindowRect(zebar, out barBounds))
-                        {
-                            var bar = Rectangle.Intersect(bounds, Rectangle.FromLTRB(
-                                barBounds.Left, barBounds.Top, barBounds.Right, barBounds.Bottom));
-                            if (bar.Width > 0 && bar.Height > 0)
-                            {
-                                bar.Offset(-bounds.X, -bounds.Y);
-                                graphics.FillRectangle(Brushes.Black, bar);
-                            }
-                        }
-                    }
+                    var bar = Rectangle.Intersect(bounds, Rectangle.FromLTRB(
+                        barBounds.Left, barBounds.Top, barBounds.Right, barBounds.Bottom));
+                    bar.Offset(-bounds.X, -bounds.Y);
+                    barMask = bar;
                 }
-                catch
-                {
-                    snapshot.Dispose();
-                    throw;
-                }
+                desktop = new DesktopSnapshot(bounds);
             }
-            DoubleBuffered = true;
+            DoubleBuffered = compositeBackdrop;
             // Native layout changes can finish after GlazeWM sends its events.
             stackTimer.Tick += (sender, args) => PositionBehindWorkspace();
             Shown += (sender, args) => stackTimer.Start();
@@ -1115,14 +1174,14 @@ internal static partial class CycleWindows
             {
                 using (var graphics = Graphics.FromImage(backdrop))
                 {
-                    graphics.Clear(Color.FromArgb(140, Color.Black));
+                    graphics.Clear(Color.FromArgb(BackdropDim, Color.Black));
                     if (frames.Length != 0)
                     {
                         var area = frames.Aggregate(Rectangle.Union);
                         using (var capture = new Bitmap(area.Width, area.Height, PixelFormat.Format24bppRgb))
                         {
                             using (var captureGraphics = Graphics.FromImage(capture))
-                            using (var dim = new SolidBrush(Color.FromArgb(140, Color.Black)))
+                            using (var dim = new SolidBrush(Color.FromArgb(BackdropDim, Color.Black)))
                             {
                                 captureGraphics.CopyFromScreen(bounds.X + area.X, bounds.Y + area.Y, 0, 0, area.Size);
                                 captureGraphics.FillRectangle(dim, 0, 0, area.Width, area.Height);
@@ -1249,16 +1308,24 @@ internal static partial class CycleWindows
             if (disposing)
             {
                 stackTimer.Dispose();
+                if (desktop != null) desktop.Dispose();
                 if (snapshot != null) snapshot.Dispose();
             }
             base.Dispose(disposing);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            // The prepared snapshot covers the client area in one blit.
+            if (desktop == null) base.OnPaintBackground(e);
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
             if (compositeBackdrop) return;
-            if (snapshot != null) e.Graphics.DrawImageUnscaled(snapshot, 0, 0);
+            if (desktop != null) desktop.Paint(e.Graphics);
+            if (barMask.Width > 0) e.Graphics.FillRectangle(Brushes.Black, barMask);
             if (scratchWindows.Count != 0) return;
 
             TextRenderer.DrawText(e.Graphics, EmptyWorkspaceText(),
