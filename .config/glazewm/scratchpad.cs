@@ -338,6 +338,7 @@ internal static partial class CycleWindows
                 foreach (var request in switches.GetConsumingEnumerable(token))
                 {
                     var slot = request.Slot;
+                    string special = null;
                     var destinationWindow = IntPtr.Zero;
                     IntPtr[] outgoing = null;
                     try
@@ -347,20 +348,28 @@ internal static partial class CycleWindows
                             if (!workspaceInputEnabled || token.IsCancellationRequested) continue;
                             if (slot != 0 && overview != null) BeginInvoke(new Action(() => { if (overview != null) overview.Close(); }));
                             if (slot < 0 && CloseBackdropOnForegroundMonitor()) continue;
-                            string special = null;
                             session.Run(token, (socket, timeout) =>
                             {
                                 if (slot < 0)
                                     special = FocusRecentOnMonitor(socket, timeout, true);
                                 else
                                 {
-                                    var monitor = ScratchpadMonitors(socket, timeout).FirstOrDefault(m =>
+                                    var monitors = ScratchpadMonitors(socket, timeout);
+                                    var monitor = monitors.FirstOrDefault(m =>
                                         request.Side == null ? Equals(m["hasFocus"], true) : Prefix(m) == request.Side);
                                     if (monitor == null) return;
                                     if (request.WorkspaceId != null)
                                     {
-                                        var target = NumberedWorkspaces(monitor)
+                                        var target = Overview.Entries(monitor, monitors)
                                             .FirstOrDefault(w => Equals(w["id"], request.WorkspaceId));
+                                        if (target != null && IsSpecialWorkspace((string)target["name"]))
+                                        {
+                                            if (Equals(monitor["hasFocus"], true) &&
+                                                !ScratchpadChildren(monitor).Any(w => Equals(w["isDisplayed"], true) &&
+                                                    Equals(w["id"], request.WorkspaceId)))
+                                                special = (string)target["name"];
+                                            return;
+                                        }
                                         if (target != null)
                                         {
                                             outgoing = WorkspaceHandles(ScratchpadChildren(monitor)
@@ -374,11 +383,11 @@ internal static partial class CycleWindows
                                             WaitForDestination(target);
                                         }
                                     }
-                                    else if (slot == 0) BeginInvoke(new Action(() => ToggleOverview(monitor)));
+                                    else if (slot == 0) BeginInvoke(new Action(() => ToggleOverview(monitor, monitors)));
                                     else FocusWithFrame(socket, timeout, monitor, Prefix(monitor) + slot);
                                 }
                             });
-                            if (special != null) OpenRecentSpecialWorkspace(special);
+                            if (request.Source == null && special != null) OpenRecentSpecialWorkspace(special);
                         }
                     }
                     catch (Exception error)
@@ -391,6 +400,13 @@ internal static partial class CycleWindows
                             BeginInvoke(new Action(() =>
                             {
                                 if (overview != request.Source) return;
+                                // Remove the grid before the overlay captures its backdrop.
+                                if (special != null)
+                                {
+                                    request.Source.Close();
+                                    OpenRecentSpecialWorkspace(special);
+                                    return;
+                                }
                                 // Closing the form can restore the previous foreground app.
                                 // Leave unrelated focus changes (e.g. another monitor) alone.
                                 if (destinationWindow != IntPtr.Zero && GetForegroundWindow() == request.Source.Handle &&
@@ -407,23 +423,43 @@ internal static partial class CycleWindows
             catch (OperationCanceledException) { }
         }
 
-        private void ToggleOverview(Dictionary<string, object> monitor)
+        private void ToggleOverview(Dictionary<string, object> monitor, Dictionary<string, object>[] monitors)
         {
             if (overview != null) { overview.Close(); return; }
             if (!workspaceInputEnabled) return;
             var side = Prefix(monitor);
-            var view = new Overview(monitor);
+            // AltSnap can consume the button press while a native move is active.
+            bool dragging = movingWindow != IntPtr.Zero || GetAsyncKeyState(1) < 0;
+            var view = new Overview(monitor, monitors, dragging);
             overview = view;
             view.FormClosed += (sender, args) => overview = null;
+            view.CloseRequested += id =>
+            {
+                view.Close();
+                if (!workspaceInputEnabled) return;
+                var worker = new Thread(() => CloseWorkspace(id)) { IsBackground = true };
+                worker.SetApartmentState(ApartmentState.STA);
+                worker.Start();
+            };
             view.Chosen += id =>
             {
                 if (!switches.TryAdd(new SwitchRequest { Side = side, WorkspaceId = id, Source = view }))
                     view.Close();
             };
             view.Show();
-            ActivateWindow(view.Handle);
+            if (!dragging) ActivateWindow(view.Handle);
             view.WatchLayout(side);
         }
+
+        private delegate void MoveEvent(IntPtr hook, uint kind, IntPtr window, int obj, int child, uint thread, uint time);
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module, MoveEvent callback,
+            uint process, uint thread, uint flags);
+        [DllImport("user32.dll")]
+        private static extern bool UnhookWinEvent(IntPtr hook);
+        private readonly MoveEvent moveCallback;
+        private readonly IntPtr moveHook;
+        private IntPtr movingWindow;
 
         public ScratchpadHotkeys()
         {
@@ -442,6 +478,13 @@ internal static partial class CycleWindows
                 LogScratchpadError(new InvalidOperationException(
                     "Could not reserve these Alt shortcuts: " + new string(unavailable.ToArray())));
 
+            const uint moveStart = 10, moveEnd = 11;
+            moveCallback = (handle, kind, window, obj, child, thread, time) =>
+            {
+                if (kind == moveStart) movingWindow = window;
+                else if (window == movingWindow) movingWindow = IntPtr.Zero;
+            };
+            moveHook = SetWinEventHook(moveStart, moveEnd, IntPtr.Zero, moveCallback, 0, 0, 0);
             recentWorkspaceHook = OnKeyboardInput;
             hook = SetWindowsHookEx(13, recentWorkspaceHook, GetModuleHandle(null), 0);
             if (hook == IntPtr.Zero)
@@ -697,6 +740,7 @@ internal static partial class CycleWindows
 
         protected override void OnHandleDestroyed(EventArgs e)
         {
+            if (moveHook != IntPtr.Zero) UnhookWinEvent(moveHook);
             if (hook != IntPtr.Zero) UnhookWindowsHookEx(hook);
             foreach (var id in registered) UnregisterHotKey(Handle, id);
             registered.Clear();

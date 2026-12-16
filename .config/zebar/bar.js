@@ -740,7 +740,7 @@ async function watchAutoHide() {
     } else if (name && performance.now() - hoverSince >= mouse.dragHover) {
       hoverSince = Infinity;
       // Carry a whole window with us. OLE content stays in the source app.
-      if (moving) void moveWindow(moving, name, true);
+      if (moving) void moveWindow(moving, name, 'hover');
       else void activateWorkspace(name).catch(error => console.warn('Workspace hover:', error));
     }
   }
@@ -773,7 +773,10 @@ async function watchAutoHide() {
     if (result.code) throw new Error(result.stderr || 'Restore tiling failed');
   }
 
-  async function moveWindow(dragged, name, follow = false) {
+  async function moveWindow(dragged, name, mode = 'drop') {
+    // Overview drops arrive after release. Only a live hover can interrupt a move.
+    const hovering = mode === 'hover';
+    const follow = hovering || mode === 'gridDrop';
     // Match --stash while targeting the dragged window even if focus changed.
     const command = async (...args) => {
       const result = await windowCommand(dragged.id, ...args);
@@ -783,16 +786,17 @@ async function watchAutoHide() {
       providers.outputMap.glazewm?.allWorkspaces.some(w =>
         special.includes(w.name) && findWindow(w, Number(dragged.handle)));
     const transfer = { handle: Number(dragged.handle), interrupted: false };
-    if (follow) following = transfer;
-    if (leavingSpecial && follow) {
+    if (hovering) following = transfer;
+    if (leavingSpecial && hovering) {
       window.clearTimeout(pendingTiles.get(transfer.handle)?.timer);
       const timer = window.setTimeout(() => pendingTiles.delete(transfer.handle), 60000);
       pendingTiles.set(transfer.handle, { id: dragged.id, timer });
     }
     try {
       const destination = workspaceName(name);
+      const destinationId = providers.outputMap.glazewm?.allWorkspaces.find(w => w.name === destination)?.id;
       await command('move', '--workspace', destination);
-      if (follow) {
+      if (hovering) {
         // A native move ending during the switch can retile the window back
         // on the source. Let GlazeWM finish before reapplying the move.
         await new Promise(resolve => window.setTimeout(resolve, 120));
@@ -801,12 +805,16 @@ async function watchAutoHide() {
       if (special.includes(name)) {
         await command('set-floating', '--centered');
         if (follow && specialDisplayed !== name) await activateWorkspace(name);
-      } else if (leavingSpecial && (!follow || transfer.interrupted)) {
+      } else if (leavingSpecial && (!hovering || transfer.interrupted)) {
         await command('set-tiling');
       }
       if (follow && numbered.includes(name)) {
-        // Names can compact when the last window leaves the source.
-        await providers.outputMap.glazewm?.runCommand(`focus --container-id ${dragged.id}`);
+        // Focusing a hidden child alone can leave its sibling tiles cloaked.
+        // Track existing destinations by ID in case the move compacted the slots.
+        const wm = providers.outputMap.glazewm;
+        const current = destinationId && wm?.allWorkspaces.find(w => w.id === destinationId);
+        await wm?.runCommand(`focus --workspace ${current?.name ?? destination}`);
+        await wm?.runCommand(`focus --container-id ${dragged.id}`);
       }
     } catch (error) {
       const pending = pendingTiles.get(transfer.handle);
@@ -867,15 +875,16 @@ async function watchAutoHide() {
     const content = event === 'oledrag' || event === 'oledrop';
     if (content && oleSession?.source !== Number(handle)) return;
     if (event === 'drag') oleSession = null;
+    const grid = event === 'gridDrop';
     const preview = event === 'drag' || event === 'oledrag';
-    if (!preview && event !== 'drop' && event !== 'oledrop') {
+    if (!grid && !preview && event !== 'drop' && event !== 'oledrop') {
       resetDrop();
       if (['conceal', 'reveal', 'pin'].includes(event)) setState(event);
       return;
     }
     if (dragHandle !== handle) resetDrop();
     dragHandle = handle;
-    const target = bar.inert ? null : document.elementFromPoint(px / devicePixelRatio, py / devicePixelRatio);
+    const target = grid || bar.inert ? null : document.elementFromPoint(px / devicePixelRatio, py / devicePixelRatio);
     // The native move loop can capture pointer events, so drive the same
     // preview from the helper while crossing the toggle, gap and menu.
     if (preview && specialGroup.contains(target)) {
@@ -885,7 +894,7 @@ async function watchAutoHide() {
       dragPreview = false;
       showSpecial(false);
     }
-    const name = target === plus
+    const name = grid ? px : target === plus
       ? numbered.find(id => buttons.get(id).hidden)
       : target?.dataset.workspaceLabel;
     const workspaces = providers.outputMap.glazewm?.allWorkspaces ?? [];
@@ -909,7 +918,7 @@ async function watchAutoHide() {
     }
     resetDrop();
     if (valid) {
-      if (!content) void moveWindow(dragged, name);
+      if (!content) void moveWindow(dragged, name, event);
       else if (oleSession.app) void moveDetachedWindow(oleSession, name);
     }
   });

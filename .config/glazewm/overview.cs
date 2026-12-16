@@ -36,8 +36,21 @@ internal static partial class CycleWindows
         private Rectangle[] cards;
         private string[] labels;
         private readonly List<IntPtr> previews = new List<IntPtr>();
-        private int columns, gap, caption;
-        private readonly Color accent, onAccent, edge;
+        private int gap, caption, numberedCount, freeSlot;
+
+        public static Node[] Entries(Node monitor, Node[] monitors)
+        {
+            var numbered = NumberedWorkspaces(monitor);
+            if (!IsOverlayMonitor(monitor)) return numbered.ToArray();
+            var specials = monitors.SelectMany(ScratchpadChildren)
+                .Where(w => IsSpecialWorkspace((string)w["name"]) && ScratchpadChildren(w).Any())
+                .OrderBy(w => WorkspaceProtocol.SpecialWorkspaces.IndexOf((string)w["name"], StringComparison.Ordinal));
+            return numbered.Concat(specials).ToArray();
+        }
+        private readonly Color accent, onAccent, edge, error;
+        private int hoverClose = -1;
+        private string pressedClose;
+        public event Action<string> CloseRequested;
         private int selected;
         private Bitmap backdrop;
         private static string cacheKey;
@@ -132,9 +145,12 @@ internal static partial class CycleWindows
         private bool switching;
         private System.Drawing.Point lastPointer;
 
-        public Overview(Node monitor)
+        private readonly bool dragging;
+
+        public Overview(Node monitor, Node[] monitors = null, bool dragging = false)
         {
-            Text = "Workspace overview";
+            this.dragging = dragging;
+            Text = WorkspaceProtocol.OverviewTitle;
             AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
@@ -149,34 +165,47 @@ internal static partial class CycleWindows
             ForeColor = color("on_background", "#e1e4da");
             accent = color("primary", "#a4d396");
             onAccent = color("on_primary", "#10380c");
+            error = color("error", "#ffb4ab");
             edge = color("surface_variant", "#43483f");
-            Arrange(NumberedWorkspaces(monitor).ToArray());
+            Arrange(Entries(monitor, monitors ?? new[] { monitor }));
         }
 
         private void Arrange(Node[] latest)
         {
+            hoverClose = -1;
             spaces = latest;
             selected = Math.Max(0, Array.FindIndex(spaces, w => Equals(w["isDisplayed"], true)));
             cards = new Rectangle[spaces.Length];
             labels = new string[spaces.Length];
             gap = Math.Max(12, Math.Min(Width, Height) / 45);
             caption = gap + 18;
-            columns = Math.Max(1, (int)Math.Ceiling(Math.Sqrt(spaces.Length)));
-            int rows = Math.Max(1, (spaces.Length + columns - 1) / columns);
+            numberedCount = spaces.Count(w => IsLocal((string)w["name"]));
+            freeSlot = AutomaticSlots.Except(spaces.Take(numberedCount)
+                .Select(w => int.Parse(((string)w["name"]).Substring(1)))).FirstOrDefault();
+            int specialCount = spaces.Length - numberedCount;
+            int columns = Math.Max(1, (int)Math.Ceiling(Math.Sqrt(numberedCount)));
+            int rows = Math.Max(1, (numberedCount + columns - 1) / columns);
+            int specialWidth = Math.Min((Width - 7 * gap) / 6, (int)(Width * .15));
+            int specialHeight = specialWidth * Height / Width;
+            int strip = specialCount == 0 ? 0 : specialHeight + 2 * caption + gap;
+            int available = Height - strip;
             double scale = Math.Min(0.65, Math.Min(
                 (Width - gap * (columns + 4)) / (double)(columns * Width),
-                (Height - gap * (rows + 5) - rows * caption) / (double)(rows * Height)));
+                (available - gap * (rows + 5) - rows * caption) / (double)(rows * Height)));
             int width = (int)(Width * scale), height = (int)(Height * scale);
-            int left = (Width - columns * (width + gap) + gap) / 2;
-            int top = (Height - rows * (height + caption + gap) + gap) / 2;
-            for (int i = 0; i < spaces.Length; i++)
+            int top = (available - rows * (height + caption + gap) + gap) / 2;
+            for (int i = 0; i < numberedCount; i++)
             {
                 int row = i / columns;
-                int count = Math.Min(columns, spaces.Length - row * columns);
-                int offset = (columns - count) * (width + gap) / 2;
-                cards[i] = new Rectangle(left + offset + i % columns * (width + gap),
+                int count = Math.Min(columns, numberedCount - row * columns);
+                int left = (Width - count * (width + gap) + gap) / 2;
+                cards[i] = new Rectangle(left + i % columns * (width + gap),
                     top + row * (height + caption + gap), width, height);
             }
+            int start = (Width - specialCount * (specialWidth + gap) + gap) / 2;
+            for (int i = 0; i < specialCount; i++)
+                cards[numberedCount + i] = new Rectangle(start + i * (specialWidth + gap),
+                    available + caption - gap, specialWidth, specialHeight);
         }
 
         protected override void OnLoad(EventArgs e)
@@ -223,8 +252,9 @@ internal static partial class CycleWindows
                         Node[] latest = null;
                         await Task.Run(() => session.Run(stop.Token, (socket, timeout) =>
                         {
-                            var monitor = ScratchpadMonitors(socket, timeout).FirstOrDefault(m => Prefix(m) == side);
-                            if (monitor != null) latest = NumberedWorkspaces(monitor).ToArray();
+                            var monitors = ScratchpadMonitors(socket, timeout);
+                            var monitor = monitors.FirstOrDefault(m => Prefix(m) == side);
+                            if (monitor != null) latest = Entries(monitor, monitors);
                         }));
                         if (stop.IsCancellationRequested || switching || latest == null) return;
                         if (MouseButtons != MouseButtons.None || LayoutValues(spaces).SequenceEqual(LayoutValues(latest))) continue;
@@ -254,23 +284,35 @@ internal static partial class CycleWindows
                 labels[i] =
                     (windows.Count == 0 ? "Empty" : string.Join("  ·  ", apps) +
                     (visible.Length == 0 ? " (minimized)" : ""));
+                var area = PreviewBounds(spaces[i]);
+                if (i >= numberedCount && visible.Length > 0)
+                    area = visible.Select(PreviewBounds).Aggregate(Rectangle.Union);
+                // DWM paints above GDI, so keep live pixels below the clickable header.
+                var preview = cards[i];
+                preview.Offset(0, caption);
                 foreach (var window in visible.OrderBy(w => Equals(w["hasFocus"], true)))
-                    AddPreview(spaces[i], window, cards[i]);
+                    AddPreview(area, window, preview);
             }
             Invalidate();
         }
 
-        private void AddPreview(Node space, Node window, Rectangle card)
+        private static Rectangle PreviewBounds(Node node)
+        {
+            return new Rectangle(Convert.ToInt32(node["x"]), Convert.ToInt32(node["y"]),
+                Math.Max(1, Convert.ToInt32(node["width"])), Math.Max(1, Convert.ToInt32(node["height"])));
+        }
+
+        private void AddPreview(Rectangle space, Node window, Rectangle card)
         {
             // Hidden workspaces can use different origins. Map each tile relative to its workspace.
-            double scale = Math.Min((card.Width - 12.0) / Convert.ToInt32(space["width"]),
-                (card.Height - 12.0) / Convert.ToInt32(space["height"]));
+            double scale = Math.Min((card.Width - 12.0) / space.Width,
+                (card.Height - 12.0) / space.Height);
             int width = (int)(Convert.ToInt32(window["width"]) * scale);
             int height = (int)(Convert.ToInt32(window["height"]) * scale);
-            int x = card.X + (int)((card.Width - Convert.ToInt32(space["width"]) * scale) / 2 +
-                (Convert.ToInt32(window["x"]) - Convert.ToInt32(space["x"])) * scale);
-            int y = card.Y + (int)((card.Height - Convert.ToInt32(space["height"]) * scale) / 2 +
-                (Convert.ToInt32(window["y"]) - Convert.ToInt32(space["y"])) * scale);
+            int x = card.X + (int)((card.Width - space.Width * scale) / 2 +
+                (Convert.ToInt32(window["x"]) - space.X) * scale);
+            int y = card.Y + (int)((card.Height - space.Height * scale) / 2 +
+                (Convert.ToInt32(window["y"]) - space.Y) * scale);
             var area = Rectangle.Intersect(new Rectangle(x, y, width, height), Rectangle.Inflate(card, -5, -5));
             if (area.Width <= 0 || area.Height <= 0) return;
             IntPtr thumbnail;
@@ -286,6 +328,7 @@ internal static partial class CycleWindows
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             foreach (var thumbnail in previews) DwmUnregisterThumbnail(thumbnail);
+            if (dragPreview != IntPtr.Zero) DwmUnregisterThumbnail(dragPreview);
             backdrop = null;
             base.OnFormClosed(e);
         }
@@ -312,12 +355,20 @@ internal static partial class CycleWindows
             using (var highlight = new SolidBrush(accent))
             using (var shadow = new SolidBrush(Color.FromArgb(68, Color.Black)))
             {
+                if (numberedCount < cards.Length)
+                {
+                    var first = cards[numberedCount];
+                    var heading = new Rectangle(first.Left, first.Top - caption, Width - first.Left, caption);
+                    TextRenderer.DrawText(g, "Special workspaces", font, heading, ForeColor,
+                        TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                }
                 if (cards.Length == 0)
                     TextRenderer.DrawText(g, "No open numbered workspaces", font, ClientRectangle, ForeColor,
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 for (int i = 0; i < cards.Length; i++)
                 {
                     var r = cards[i];
+                    r.Height += caption;
                     using (var path = Outline(r, 20))
                     {
                         g.TranslateTransform(0, 4);
@@ -327,20 +378,44 @@ internal static partial class CycleWindows
                         g.DrawPath(selected == i ? ring : border, path);
                     }
                     int inset = caption / 6;
-                    var badge = new Rectangle(r.Left, r.Bottom + inset, caption, caption - 2 * inset);
+                    var badge = new Rectangle(r.Left + inset, r.Top + inset, caption, caption - 2 * inset);
                     using (var outline = Outline(badge, 9))
                     {
                         g.FillPath(selected == i ? highlight : surface, outline);
                         if (selected != i) g.DrawPath(border, outline);
                     }
-                    TextRenderer.DrawText(g, ((string)spaces[i]["name"]).Substring(1), font, badge,
+                    var name = (string)spaces[i]["name"];
+                    TextRenderer.DrawText(g, i < numberedCount ? name.Substring(1) : name, font, badge,
                         selected == i ? onAccent : ForeColor, TextFormatFlags.HorizontalCenter |
                         TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                    var close = CloseBounds(i);
+                    DrawClose(g, close, hoverClose == i);
                     TextRenderer.DrawText(g, labels[i] ?? "", font,
-                        new Rectangle(badge.Right + inset, r.Bottom, r.Width - caption - inset, caption),
+                        new Rectangle(badge.Right + inset, r.Top, Math.Max(1, close.Left - badge.Right - inset), caption),
                         ForeColor, TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
                         TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
                 }
+            }
+        }
+
+        private Rectangle CloseBounds(int i)
+        {
+            return new Rectangle(cards[i].Right - caption, cards[i].Top, caption, caption);
+        }
+
+        private void DrawClose(Graphics g, Rectangle bounds, bool hot)
+        {
+            int inset = bounds.Width / 6;
+            var circle = Rectangle.Inflate(bounds, -inset, -inset);
+            using (var fill = new SolidBrush(hot ? error : edge))
+            using (var stroke = new Pen(hot ? BackColor : ForeColor, Math.Max(1.6f, caption / 22f)))
+            {
+                g.FillEllipse(fill, circle);
+                int x = bounds.Left + bounds.Width / 2, y = bounds.Top + bounds.Height / 2;
+                int d = Math.Max(4, bounds.Width / 8);
+                stroke.StartCap = stroke.EndCap = LineCap.Round;
+                g.DrawLine(stroke, x - d, y - d, x + d, y + d);
+                g.DrawLine(stroke, x - d, y + d, x + d, y - d);
             }
         }
 
@@ -356,19 +431,109 @@ internal static partial class CycleWindows
             Invalidate(Rectangle.Inflate(area, 4, 4));
         }
 
+        // Keep native move capture with the source while the grid is visible.
+        protected override bool ShowWithoutActivation { get { return dragging; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var parameters = base.CreateParams;
+                if (dragging) parameters.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE
+                return parameters;
+            } }
+
+        private IntPtr dragPreview;
+        private Size dragSize;
+
+        private void ShowDraggedWindow(IntPtr source, System.Drawing.Point point)
+        {
+            if (dragPreview == IntPtr.Zero)
+            {
+                Rect bounds;
+                if (!GetWindowRect(source, out bounds)) return;
+                int width = Math.Max(1, bounds.Right - bounds.Left);
+                int height = Math.Max(1, bounds.Bottom - bounds.Top);
+                double scale = Math.Min(1, Math.Min(ClientSize.Width * .14 / width, ClientSize.Height * .16 / height));
+                dragSize = new Size(Math.Max(1, (int)(width * scale)), Math.Max(1, (int)(height * scale)));
+                if (DwmRegisterThumbnail(Handle, source, out dragPreview) != 0) return;
+            }
+            int x = point.X + 16, y = point.Y + 16;
+            if (x + dragSize.Width > ClientSize.Width) x = point.X - dragSize.Width - 16;
+            if (y + dragSize.Height > ClientSize.Height) y = point.Y - dragSize.Height - 16;
+            var properties = new ThumbnailProperties {
+                Flags = 1 | 4 | 8, Visible = ClientRectangle.Contains(point) ? 1 : 0, Opacity = 220,
+                Destination = new Rect { Left = x, Top = y, Right = x + dragSize.Width, Bottom = y + dragSize.Height }
+            };
+            DwmUpdateThumbnailProperties(dragPreview, ref properties);
+        }
+
+        protected override void WndProc(ref Message message)
+        {
+            if (message.Msg != WorkspaceProtocol.OverviewDragMessage)
+            {
+                base.WndProc(ref message);
+                return;
+            }
+            if (switching || !Visible || cards == null) return;
+            var point = PointToClient(Cursor.Position);
+            if (message.WParam == IntPtr.Zero) ShowDraggedWindow(message.LParam, point);
+            int hit = Hit(point);
+            // Only empty space inside this display creates a workspace.
+            int target = hit < 0 && ClientRectangle.Contains(point) ? freeSlot : 0;
+            if (hit >= 0 && !CloseBounds(hit).Contains(point) && !Equals(spaces[hit]["isDisplayed"], true))
+            {
+                if (hit != selected) { InvalidateCard(selected); selected = hit; InvalidateCard(selected); }
+                var name = (string)spaces[hit]["name"];
+                target = hit < numberedCount ? int.Parse(name.Substring(1)) : (int)name[0];
+            }
+            if (message.WParam.ToInt32() == 1) message.Result = new IntPtr(target);
+            if (message.WParam != IntPtr.Zero)
+            {
+                switching = true;
+                BeginInvoke(new Action(Close));
+            }
+        }
+
         protected override void OnMouseMove(MouseEventArgs e)
         {
             if (switching || lastPointer == e.Location) return;
             lastPointer = e.Location;
             int hit = Hit(e.Location);
+            int hot = hit >= 0 && CloseBounds(hit).Contains(e.Location) ? hit : -1;
+            if (hot != hoverClose)
+            {
+                if (hoverClose >= 0) Invalidate(CloseBounds(hoverClose));
+                hoverClose = hot;
+                if (hot >= 0) Invalidate(CloseBounds(hot));
+            }
             if (hit >= 0 && hit != selected) { InvalidateCard(selected); selected = hit; InvalidateCard(selected); }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            int hit = Hit(e.Location);
+            pressedClose = hit >= 0 && e.Button == MouseButtons.Left && CloseBounds(hit).Contains(e.Location)
+                ? (string)spaces[hit]["id"] : null;
+            base.OnMouseDown(e);
         }
 
         protected override void OnMouseClick(MouseEventArgs e)
         {
+            if (switching) return;
             int hit = Hit(e.Location);
-            if (hit >= 0 && e.Button == MouseButtons.Left) Choose(hit);
-            else Close();
+            if (hit < 0 || e.Button != MouseButtons.Left) { Close(); return; }
+            if (CloseBounds(hit).Contains(e.Location))
+            {
+                // A drag or layout change must never close a different workspace.
+                if (pressedClose != null && Equals(spaces[hit]["id"], pressedClose))
+                {
+                    switching = true;
+                    CloseRequested(pressedClose);
+                }
+                return;
+            }
+            if (pressedClose == null) Choose(hit);
         }
 
         private void Choose(int index)
@@ -386,6 +551,17 @@ internal static partial class CycleWindows
                 BeginInvoke(new Action(() => { if (!switching && !ContainsFocus && !IsDisposed) Close(); }));
         }
 
+        private int AdjacentRow(int direction)
+        {
+            var current = cards[selected];
+            int center = current.Left + current.Width / 2;
+            return Enumerable.Range(0, cards.Length)
+                .Where(i => Math.Sign(cards[i].Top - current.Top) == direction)
+                .OrderBy(i => Math.Abs(cards[i].Top - current.Top))
+                .ThenBy(i => Math.Abs(cards[i].Left + cards[i].Width / 2 - center))
+                .DefaultIfEmpty(selected).First();
+        }
+
         protected override bool ProcessCmdKey(ref Message msg, Keys key)
         {
             if (key == Keys.Escape) { Close(); return true; }
@@ -396,8 +572,8 @@ internal static partial class CycleWindows
                 case Keys.Enter: Choose(selected); return true;
                 case Keys.Left: selected--; break;
                 case Keys.Right: selected++; break;
-                case Keys.Up: selected -= columns; break;
-                case Keys.Down: selected += columns; break;
+                case Keys.Up: selected = AdjacentRow(-1); break;
+                case Keys.Down: selected = AdjacentRow(1); break;
                 default: return base.ProcessCmdKey(ref msg, key);
             }
             selected = Math.Max(0, Math.Min(cards.Length - 1, selected));

@@ -323,6 +323,9 @@ internal static class HideBar
         }
     }
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindWindow(string className, string title);
+
     private static void WatchWindowEvents(IntPtr bar, int dragHover)
     {
         const uint captureStart = 8, captureEnd = 9, moveStart = 10, moveEnd = 11;
@@ -334,7 +337,7 @@ internal static class HideBar
         var moved = false;
         var timer = new System.Windows.Forms.Timer { Interval = 16 };
 
-        Action<bool> report = drop =>
+        Action<bool, bool> report = (drop, cancel) =>
         {
             Point cursor;
             Rect bounds, current;
@@ -344,7 +347,26 @@ internal static class HideBar
                 moved = current.Right - current.Left == initial.Right - initial.Left &&
                     current.Bottom - current.Top == initial.Bottom - initial.Top &&
                     (current.Left != initial.Left || current.Top != initial.Top);
-            if (moved && GetCursorPos(out cursor) && GetWindowRect(bar, out bounds) &&
+            if (!moved || !GetCursorPos(out cursor)) return;
+            var grid = oleCapture == IntPtr.Zero ? FindWindow(null, WorkspaceProtocol.OverviewTitle) : IntPtr.Zero;
+            if (grid != IntPtr.Zero && MonitorFromWindow(grid, 0) == MonitorFromWindow(bar, 0))
+            {
+                if (hovering) Notify("leave");
+                hovering = false;
+                IntPtr result;
+                // The overview owns the pointer preview until release, even across gaps.
+                int action = !drop ? 0 : cancel || GetAsyncKeyState(27) < 0 ? -1 : 1;
+                if (SendMessageTimeout(grid, WorkspaceProtocol.OverviewDragMessage,
+                    new IntPtr(action), moving, 2, 100, out result) != IntPtr.Zero &&
+                    action == 1 && result != IntPtr.Zero)
+                {
+                    int card = result.ToInt32();
+                    string label = card <= 10 ? card.ToString() : ((char)card).ToString();
+                    Notify("gridDrop " + moving.ToInt64() + " " + label);
+                }
+                return;
+            }
+            if (!cancel && GetWindowRect(bar, out bounds) &&
                 cursor.X >= bounds.Left && cursor.X < bounds.Right &&
                 cursor.Y >= bounds.Top && cursor.Y < bounds.Bottom)
             {
@@ -360,7 +382,7 @@ internal static class HideBar
             }
         };
 
-        timer.Tick += (sender, args) => report(false);
+        timer.Tick += (sender, args) => report(false, false);
         WinEvent callback = (hook, kind, window, obj, child, thread, time) =>
         {
             // AltSnap consumes the mouse press but still emits move/size events.
@@ -395,9 +417,12 @@ internal static class HideBar
                 : kind == moveEnd && window == moving))
             {
                 timer.Stop();
-                if (GetAsyncKeyState(leftButton) >= 0)
+                if (GetAsyncKeyState(leftButton) < 0 && oleCapture == IntPtr.Zero &&
+                    FindWindow(null, WorkspaceProtocol.OverviewTitle) != IntPtr.Zero)
+                    report(true, true);
+                else if (GetAsyncKeyState(leftButton) >= 0)
                 {
-                    report(true);
+                    report(true, false);
                     // A hover transfer can finish away from the bar.
                     if (oleCapture == IntPtr.Zero) Notify("released " + moving.ToInt64());
                 }

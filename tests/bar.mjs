@@ -158,6 +158,37 @@ hover();
 hover();
 assert.deepEqual(commands.splice(0), ['focus --workspace R2']);
 dragWatcher.receive('leave');
+const transfers = [];
+const shellExec = zebar.shellExec;
+zebar.shellExec = async (_, args) => { transfers.push(Array.from(args)); return { code: 0 }; };
+wm.allWorkspaces[0].children = [{ type: 'window', handle: 123, id: 'dragged' }];
+dragWatcher.receive('gridDrop 123 1');
+dragWatcher.receive('gridDrop 999 2');
+dragWatcher.receive('gridDrop 123 10');
+await new Promise(resolve => setImmediate(resolve));
+assert.deepEqual(transfers.splice(0), [['command', '--id', 'dragged', 'move', '--workspace', 'R10']]);
+assert.deepEqual(commands.splice(0), ['focus --workspace R10', 'focus --container-id dragged']);
+// A populated destination can be renumbered while the move command is in flight.
+wm.allWorkspaces.push({ id: 'tiles', name: 'R3', parentId: 'right', isDisplayed: false });
+dragWatcher.receive('gridDrop 123 3');
+wm.allWorkspaces[1].name = 'R2';
+await new Promise(resolve => setImmediate(resolve));
+assert.deepEqual(transfers.splice(0), [['command', '--id', 'dragged', 'move', '--workspace', 'R3']]);
+assert.deepEqual(commands.splice(0), ['focus --workspace R2', 'focus --container-id dragged']);
+wm.allWorkspaces.pop();
+dragWatcher.receive('gridDrop 123 A');
+await new Promise(resolve => setImmediate(resolve));
+assert.deepEqual(transfers.splice(0), [
+  ['command', '--id', 'dragged', 'move', '--workspace', 'A'],
+  ['command', '--id', 'dragged', 'set-floating', '--centered'],
+]);
+assert.equal(writes.pop(), 'special A\n');
+dragWatcher.receive('drop 123 40 12');
+await new Promise(resolve => setImmediate(resolve));
+assert.deepEqual(transfers.splice(0), [['command', '--id', 'dragged', 'move', '--workspace', 'R2']]);
+assert.equal(commands.length, 0);
+zebar.shellExec = shellExec;
+delete wm.allWorkspaces[0].children;
 wm.allWorkspaces[0].isDisplayed = false;
 wm.allWorkspaces.push({ name: 'S', id: 's', parentId: 'right', isDisplayed: true });
 updates.forEach(fn => fn());

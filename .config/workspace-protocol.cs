@@ -3,6 +3,8 @@ using System;
 // Shared names for messages and per-monitor signals between the three helpers.
 internal static class WorkspaceProtocol
 {
+    public const string OverviewTitle = "Workspace overview";
+    public const int OverviewDragMessage = 0x8058;
     public const string BarTitle = "Zebar - wallpaper-bar / bar";
     public const string BackdropTitle = "GlazeWM Scratchpad Backdrop";
     public const string HotkeysWindowTitle = "GlazeWM Scratchpad Hotkeys";

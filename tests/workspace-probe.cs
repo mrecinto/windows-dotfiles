@@ -14,8 +14,24 @@ internal static partial class CycleWindows
 {
     private sealed partial class Overview
     {
+        public void CheckDragFocus()
+        {
+            var foreground = GetForegroundWindow();
+            Show();
+            try
+            {
+                if (!ShowWithoutActivation || (CreateParams.ExStyle & 0x08000000) == 0 ||
+                    GetForegroundWindow() != foreground)
+                    throw new InvalidOperationException("Drag overview took focus.");
+            }
+            finally { Close(); }
+        }
+
         public void CheckCards()
         {
+            var occupied = spaces.Take(numberedCount).Select(w => int.Parse(((string)w["name"]).Substring(1))).ToArray();
+            if (freeSlot != Enumerable.Range(1, 10).FirstOrDefault(slot => !occupied.Contains(slot)))
+                throw new InvalidOperationException("Unexpected background drop slot.");
             var hwnd = Handle;
             var images = PrepareBackgrounds(BackColor, ClientSize).GetAwaiter().GetResult();
             var loadTime = Stopwatch.StartNew();
@@ -35,6 +51,21 @@ internal static partial class CycleWindows
             for (int i = 0; i < cards.Length; i++)
                 if (!ClientRectangle.Contains(cards[i]) || Hit(cards[i].Location) != i)
                     throw new Exception("Invalid overview grid");
+            var letters = string.Concat(spaces.Skip(numberedCount).Select(w => (string)w["name"]));
+            Console.WriteLine("Special previews: " + letters);
+            if (letters.Length > 0)
+            {
+                if (spaces.Any(w => ((string)w["name"]).StartsWith("R")) ||
+                    !letters.SequenceEqual(WorkspaceProtocol.SpecialWorkspaces.Where(c => letters.Contains(c))))
+                    throw new Exception("Unexpected special workspace order or display");
+                if (numberedCount > 0)
+                {
+                    selected = numberedCount - 1;
+                    selected = AdjacentRow(1);
+                    if (selected < numberedCount || AdjacentRow(-1) >= numberedCount)
+                        throw new Exception("Cannot navigate between sections");
+                }
+            }
             foreach (var space in spaces)
             {
                 var window = OverviewWindow(space);
@@ -46,6 +77,20 @@ internal static partial class CycleWindows
             Console.WriteLine("{0} workspace cards, {1} DWM thumbnails", cards.Length, previews.Count);
             if (cards.Length > 0)
             {
+                // Exercise close routing with a stub. Never send close commands in the probe.
+                string requested = null;
+                CloseRequested += id => requested = id;
+                for (int i = 0; i < cards.Length; i++)
+                {
+                    var button = CloseBounds(i);
+                    var mouse = new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.Left,
+                        1, button.Left + button.Width / 2, button.Top + button.Height / 2, 0);
+                    OnMouseDown(mouse);
+                    OnMouseClick(mouse);
+                    if (requested != (string)spaces[i]["id"]) throw new Exception("Wrong close target");
+                    requested = null;
+                    switching = false;
+                }
                 int choices = 0;
                 Chosen += id => { if (id == (string)spaces[0]["id"]) choices++; };
                 Choose(0);
@@ -65,9 +110,11 @@ internal static partial class CycleWindows
         SetProcessDpiAwarenessContext(new IntPtr(-4));
         WithScratchpadConnection((socket, token) =>
         {
-            foreach (var monitor in ScratchpadMonitors(socket, token))
+            var monitors = ScratchpadMonitors(socket, token);
+            using (var grid = new Overview(monitors.First(), monitors, true)) grid.CheckDragFocus();
+            foreach (var monitor in monitors)
                 for (int pass = 0; pass < 3; pass++)
-                    using (var overview = new Overview(monitor)) overview.CheckCards();
+                    using (var overview = new Overview(monitor, monitors)) overview.CheckCards();
         });
         using (var session = new CommandSession())
         {
