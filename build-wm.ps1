@@ -1,6 +1,6 @@
 # Run with Windows PowerShell from a checkout on a Windows drive.
 [CmdletBinding()]
-param([string]$GlazeCli = (Get-Command glazewm.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source)
+param([switch]$WmOnly, [string]$GlazeCli = (Get-Command glazewm.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source)
 
 $ErrorActionPreference = 'Stop'
 $config = Join-Path $PSScriptRoot '.config'
@@ -31,10 +31,10 @@ foreach ($command in $pack.widgets[0].privileges.shellCommands) {
     }
 }
 $yaml = Get-Content -Raw -LiteralPath (Join-Path $wm 'config.template.yaml')
-# The digit row maps 1..9 and 0 to slots 1..10. Tilde owns the manual slot.
+# The digit row maps 1..9 and 0 to slots 1..10. Alt+tilde opens the overview.
 $numbered = foreach ($index in 0,1) {
     $prefix = @('L','R')[$index]
-    foreach ($slot in (1..10) + 0) {
+    foreach ($slot in 1..10) {
         "  - name: '$prefix$slot'`n    bind_to_monitor: $index"
     }
 }
@@ -61,7 +61,13 @@ function Build-Helper([string]$Name, [string[]]$Sources, [string]$Target = 'wine
 }
 
 try {
-    Build-Helper 'cycle-windows.exe' @("$wm\cycle-windows.cs", "$wm\scratchpad.cs", "$wm\gaming-workspace.cs")
+    Build-Helper 'cycle-windows.exe' @("$wm\cycle-windows.cs", "$wm\scratchpad.cs", "$wm\gaming-workspace.cs", "$wm\overview.cs")
+    if ($WmOnly) {
+        Copy-Item "$stage\cycle-windows.exe" "$wm\scratchpad-host.exe" -Force
+        Copy-Item "$stage\cycle-windows.exe" $paths.cycle -Force
+        [IO.File]::WriteAllText("$wm\config.yaml", $yaml, $utf8)
+        return
+    }
     Build-Helper 'watch-virtual-desktop.exe' @("$bar\watch-virtual-desktop.cs") 'exe'
     Build-Helper 'hide-bar.exe' @("$bar\hide-bar.cs")
     Copy-Item "$stage\cycle-windows.exe" "$wm\scratchpad-host.exe" -Force

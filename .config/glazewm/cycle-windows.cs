@@ -181,7 +181,7 @@ internal static partial class CycleWindows
     private static bool IsSlot(string name)
     {
         int number;
-        return int.TryParse(name, out number) && number >= 0 && number <= SlotCount && name == number.ToString();
+        return int.TryParse(name, out number) && number >= 1 && number <= SlotCount && name == number.ToString();
     }
 
     private static bool IsLocal(string name)
@@ -189,13 +189,8 @@ internal static partial class CycleWindows
         return !string.IsNullOrEmpty(name) && (name[0] == 'L' || name[0] == 'R') && IsSlot(name.Substring(1));
     }
 
-    // Slot 0 is addressable by shortcut but never allocated or renumbered.
     private static readonly IEnumerable<int> AutomaticSlots = Enumerable.Range(1, SlotCount);
 
-    private static bool IsAutomaticWorkspace(string name)
-    {
-        return IsLocal(name) && name.Substring(1) != "0";
-    }
 
     private static string Prefix(Dictionary<string, object> monitor)
     {
@@ -737,7 +732,7 @@ internal static partial class CycleWindows
                                 .ToDictionary(w => (string)w["id"], w => (string)w["name"]);
                             var next = ((object[])monitor["childFocusOrder"]).Cast<string>()
                                 .Where(local.ContainsKey).Select(key => local[key])
-                                .FirstOrDefault(IsAutomaticWorkspace);
+                                .FirstOrDefault(IsLocal);
                             if (next == null)
                             {
                                 var used = monitors.SelectMany(ScratchpadChildren).Select(w => (string)w["name"]);
@@ -787,7 +782,7 @@ internal static partial class CycleWindows
     {
         var prefix = Prefix(monitor);
         return ScratchpadChildren(monitor)
-            .Where(w => IsAutomaticWorkspace((string)w["name"]) && ((string)w["name"]).StartsWith(prefix))
+            .Where(w => IsLocal((string)w["name"]) && ((string)w["name"]).StartsWith(prefix))
             .OrderBy(w => int.Parse(((string)w["name"]).Substring(1)));
     }
 

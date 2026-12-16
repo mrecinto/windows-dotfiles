@@ -316,6 +316,7 @@ internal static partial class CycleWindows
         private readonly InputHook recentWorkspaceHook;
         private readonly IntPtr hook;
         private volatile bool workspaceInputEnabled;
+        private volatile Overview overview;
         private readonly HashSet<int> capturedKeys = new HashSet<int>();
         private readonly System.Collections.Concurrent.BlockingCollection<SwitchRequest> switches =
             new System.Collections.Concurrent.BlockingCollection<SwitchRequest>(32);
@@ -323,6 +324,8 @@ internal static partial class CycleWindows
         private struct SwitchRequest
         {
             public int Slot;
+            public string WorkspaceId;
+            public Overview Source;
             public string Side; // Keyboard shortcuts use the focused monitor.
         }
 
@@ -335,11 +338,14 @@ internal static partial class CycleWindows
                 foreach (var request in switches.GetConsumingEnumerable(token))
                 {
                     var slot = request.Slot;
+                    var destinationWindow = IntPtr.Zero;
+                    IntPtr[] outgoing = null;
                     try
                     {
                         lock (recentWorkspaceLock)
                         {
                             if (!workspaceInputEnabled || token.IsCancellationRequested) continue;
+                            if (slot != 0 && overview != null) BeginInvoke(new Action(() => { if (overview != null) overview.Close(); }));
                             if (slot < 0 && CloseBackdropOnForegroundMonitor()) continue;
                             string special = null;
                             session.Run(token, (socket, timeout) =>
@@ -350,8 +356,26 @@ internal static partial class CycleWindows
                                 {
                                     var monitor = ScratchpadMonitors(socket, timeout).FirstOrDefault(m =>
                                         request.Side == null ? Equals(m["hasFocus"], true) : Prefix(m) == request.Side);
-                                    if (monitor != null)
-                                        FocusWithFrame(socket, timeout, monitor, Prefix(monitor) + slot);
+                                    if (monitor == null) return;
+                                    if (request.WorkspaceId != null)
+                                    {
+                                        var target = NumberedWorkspaces(monitor)
+                                            .FirstOrDefault(w => Equals(w["id"], request.WorkspaceId));
+                                        if (target != null)
+                                        {
+                                            outgoing = WorkspaceHandles(ScratchpadChildren(monitor)
+                                                .FirstOrDefault(w => Equals(w["isDisplayed"], true)));
+                                            var window = OverviewWindow(target);
+                                            // Focusing a hidden child can change focus without displaying its tiles.
+                                            // The overview already covers the transition, so skip the outgoing mirror.
+                                            Request(socket, timeout, "command focus --workspace " + (string)target["name"]);
+                                            if (window != null)
+                                                destinationWindow = new IntPtr(Convert.ToInt64(window["handle"]));
+                                            WaitForDestination(target);
+                                        }
+                                    }
+                                    else if (slot == 0) BeginInvoke(new Action(() => ToggleOverview(monitor)));
+                                    else FocusWithFrame(socket, timeout, monitor, Prefix(monitor) + slot);
                                 }
                             });
                             if (special != null) OpenRecentSpecialWorkspace(special);
@@ -361,14 +385,50 @@ internal static partial class CycleWindows
                     {
                         if (!token.IsCancellationRequested) LogScratchpadError(error);
                     }
+                    finally
+                    {
+                        if (request.Source != null && !token.IsCancellationRequested)
+                            BeginInvoke(new Action(() =>
+                            {
+                                if (overview != request.Source) return;
+                                // Closing the form can restore the previous foreground app.
+                                // Leave unrelated focus changes (e.g. another monitor) alone.
+                                if (destinationWindow != IntPtr.Zero && GetForegroundWindow() == request.Source.Handle &&
+                                    Presented(destinationWindow)) ActivateWindow(destinationWindow);
+                                request.Source.Close();
+                                var active = GetForegroundWindow();
+                                if (destinationWindow != IntPtr.Zero && active != destinationWindow &&
+                                    outgoing.Contains(active) && Presented(destinationWindow))
+                                    ActivateWindow(destinationWindow);
+                            }));
+                    }
                 }
             }
             catch (OperationCanceledException) { }
         }
 
+        private void ToggleOverview(Dictionary<string, object> monitor)
+        {
+            if (overview != null) { overview.Close(); return; }
+            if (!workspaceInputEnabled) return;
+            var side = Prefix(monitor);
+            var view = new Overview(monitor);
+            overview = view;
+            view.FormClosed += (sender, args) => overview = null;
+            view.Chosen += id =>
+            {
+                if (!switches.TryAdd(new SwitchRequest { Side = side, WorkspaceId = id, Source = view }))
+                    view.Close();
+            };
+            view.Show();
+            ActivateWindow(view.Handle);
+            view.WatchLayout(side);
+        }
+
         public ScratchpadHotkeys()
         {
             Text = WorkspaceProtocol.HotkeysWindowTitle;
+            Overview.WarmUp();
             const uint alt = 1, noRepeat = 0x4000;
             var unavailable = new List<char>();
             foreach (var key in WorkspaceProtocol.SpecialWorkspaces + "C")
@@ -431,7 +491,7 @@ internal static partial class CycleWindows
                     if (!GetPhysicalCursorPos(out position)) continue;
                     var moved = position.X != previousPosition.X || position.Y != previousPosition.Y;
                     previousPosition = position;
-                    if (!workspaceInputEnabled || MouseButtonHeld())
+                    if (!workspaceInputEnabled || overview != null || MouseButtonHeld())
                     {
                         previousForeground = previousTarget = previousMonitor = IntPtr.Zero;
                         continue;
@@ -501,7 +561,7 @@ internal static partial class CycleWindows
 
             // A click, keyboard focus change, or further pointer motion can supersede the query.
             Point cursor;
-            if (token.IsCancellationRequested || !workspaceInputEnabled || MouseButtonHeld() ||
+            if (token.IsCancellationRequested || !workspaceInputEnabled || overview != null || MouseButtonHeld() ||
                 GetForegroundWindow() != foreground || !GetPhysicalCursorPos(out cursor) ||
                 GetAncestor(WindowFromPoint(cursor), 2) != target || MonitorFromPoint(cursor, 0) != monitor)
                 return;
@@ -603,6 +663,7 @@ internal static partial class CycleWindows
                 if (!workspaceInputEnabled) return;
                 int slot = message.WParam.ToInt32();
                 string side = ((char)message.LParam.ToInt32()).ToString();
+                // As with Alt+tilde, zero requests the overview, never a workspace named zero.
                 if (slot >= 0 && slot <= SlotCount && (side == "L" || side == "R") &&
                     switches.TryAdd(new SwitchRequest { Slot = slot, Side = side }))
                     message.Result = new IntPtr(1);
@@ -709,7 +770,7 @@ internal static partial class CycleWindows
         var name = (string)active["name"];
         if (!Equals(monitor["hasFocus"], true))
             Request(socket, token, "command focus --workspace " + name);
-        if (IsAutomaticWorkspace(name) && !ScratchpadChildren(active).Any()) return;
+        if (IsLocal(name) && !ScratchpadChildren(active).Any()) return;
 
         // Match quick drops on + without renumbering existing workspaces.
         var free = AutomaticSlots.Select(n => prefix + n)

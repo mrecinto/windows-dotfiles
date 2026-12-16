@@ -51,7 +51,7 @@ gaps:
 
   # Gap between windows and the screen edge.
   outer_gap:
-    # Zebar reserves its own height in the Windows work area.
+    # Windows updates the work area when Zebar docks or the taskbar changes.
     top: '10px'
     right: '10px'
     bottom: '10px'
@@ -124,7 +124,7 @@ window_behavior:
       shown_on_top: false
 
 workspaces:
-  # Start each monitor at 1. Reserve 0 for manual use.
+  # Start each monitor at 1.
 @NUMBERED_WORKSPACES@
   - name: 'W'
   - name: 'S'
@@ -214,8 +214,6 @@ keybindings:
 @SEND_BINDINGS@
   - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" --stash W']
     bindings: ['alt+shift+w']
-  - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" --send 0']
-    bindings: ['alt+shift+oem_tilde']
   - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" --stash S']
     bindings: ['alt+shift+s']
   - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" --stash D']
@@ -229,8 +227,6 @@ keybindings:
 @MOVE_BINDINGS@
   - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" W']
     bindings: ['alt+control+w']
-  - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" 0']
-    bindings: ['alt+control+a', 'alt+control+oem_tilde']
   - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" S']
     bindings: ['alt+control+s']
   - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" D']

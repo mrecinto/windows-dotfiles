@@ -13,7 +13,18 @@ Exit GlazeWM and Zebar first so the old resident host releases its shortcuts. Po
 | `.glzr\glazewm` | `.config\glazewm` |
 | `.glzr\zebar\wallpaper-bar` | `.config\zebar` |
 
-The layout still uses two monitor bindings, L and R. The special overlay follows L. Physical monitor IDs are unnecessary. The resident host handles Alt+Tab, Alt+digits, Alt+tilde, Alt+C and the special letters. Alt+0 opens slot 10. Alt+tilde opens manual slot 0. Shift and Control combinations remain in GlazeWM.
+The layout still uses two monitor bindings, L and R. The special overlay follows L. Physical monitor IDs are unnecessary. The resident host handles Alt+Tab, Alt+digits, Alt+tilde, Alt+C and the special letters. Alt+0 opens slot 10. Alt+tilde toggles a grid of open numbered workspaces on the focused monitor. Click a preview or use arrows and Enter. Escape cancels. The overview uses the Zebar palette and a blurred crop of the Windows wallpaper, with a solid theme background if the wallpaper is unavailable. DWM thumbnails update as apps draw. While the grid is open, it checks for layout changes every 350 ms. Apps that stop drawing while hidden can still show their last frame. Run `tests\probe.ps1 -Live` to check a hidden test window through the overview. Shift and Control combinations remain in GlazeWM.
+
+## Zen previews
+
+If a hidden Zen window freezes in the overview, the active browser profile can opt out of window occlusion tracking and background video suspension. These are optional local settings outside the dotfiles build. In the profile's `user.js`, use
+
+```js
+user_pref("widget.windows.window_occlusion_tracking.enabled", false);
+user_pref("media.suspend-background-video.enabled", false);
+```
+
+Restart Zen to apply. This can increase GPU and battery use across the profile. A site can still pause its own animation or video. To undo, remove those two lines and reset both preferences in `about:config`, then restart Zen.
 
 ## Verification
 

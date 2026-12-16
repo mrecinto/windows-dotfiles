@@ -1,4 +1,5 @@
-param([switch]$Backdrop, [switch]$Frame)
+param([switch]$Backdrop, [switch]$Frame, [switch]$Live)
+if ($Live) { $Frame = $true }
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -10,9 +11,9 @@ $source = if ($Frame) { "frame-probe.cs" } elseif ($Backdrop) { 'backdrop-probe.
 try {
     & $csc /nologo /optimize+ /reference:System.Web.Extensions.dll "/main:$entry" "/out:$out" `
         "$root\.config\workspace-protocol.cs" "$wm\cycle-windows.cs" "$wm\scratchpad.cs" `
-        "$wm\gaming-workspace.cs" "$PSScriptRoot\$source"
+        "$wm\gaming-workspace.cs" "$wm\overview.cs" "$PSScriptRoot\$source"
     if ($LASTEXITCODE) { throw 'Probe compilation failed' }
-    & $out
+    if ($Live) { & $out --live } else { & $out }
     if ($LASTEXITCODE) { throw 'Probe failed' }
 } finally {
     if (Test-Path $out) { Remove-Item -LiteralPath $out }

@@ -5,8 +5,7 @@ import { paths } from './paths.js';
 // Milliseconds. The native watcher shares the drag threshold for interrupted moves.
 const mouse = { menuOpen: 55, menuClose: 120, dragHover: 350, emptyFocus: 60 };
 const get = id => document.getElementById(id);
-const automaticSlots = Array.from({ length: 10 }, (_, index) => String(index + 1));
-const numbered = ['0', ...automaticSlots];
+const numbered = Array.from({ length: 10 }, (_, index) => String(index + 1));
 const special = ['W', 'A', 'S', 'D', 'I', 'O'];
 const specialToggle = get('special');
 const specialMenu = get('special-workspaces');
@@ -79,7 +78,7 @@ onSpecialPress(specialToggle, () => {
 function side() {
   const wm = providers.outputMap.glazewm;
   const monitor = wm?.currentMonitor;
-  const local = wm?.allWorkspaces.find(w => w.parentId === monitor?.id && /^[LR](?:\d|10)$/.test(w.name));
+  const local = wm?.allWorkspaces.find(w => w.parentId === monitor?.id && /^[LR](?:[1-9]|10)$/.test(w.name));
   return local?.name[0] ?? (monitor?.x > 0 ? 'R' : 'L');
 }
 
@@ -206,7 +205,7 @@ strip.addEventListener('pointerdown', event => {
   suppressClick = false;
   if (savingOrder) return;
   const id = event.target.dataset.workspaceId;
-  if (!id || event.target === buttons.get('0')) return;
+  if (!id) return;
   event.target.setPointerCapture(event.pointerId);
   reorder = { pointer: event.pointerId, id, button: event.target, start: event.clientX };
 });
@@ -218,7 +217,7 @@ function previewOrder(event) {
   if (!drag.active) {
     if (Math.abs(dx) < 5) return;
     // A normal click never measures the strip or mutates drag styles.
-    const names = automaticSlots.filter(name => !buttons.get(name).hidden);
+    const names = numbered.filter(name => !buttons.get(name).hidden);
     const tabs = names.map(name => buttons.get(name));
     const from = tabs.indexOf(drag.button);
     if (from < 0 || drag.button.dataset.workspaceId !== drag.id) {
@@ -663,7 +662,7 @@ async function followVirtualDesktop() {
     const [event, action, value] = line.trim().split(' ');
     if (event === 'fallback' && ((action === 'special' && special.includes(value)) ||
         (action === 'new' && ['L', 'R'].includes(value)) ||
-        (action === 'number' && /^[LR](?:[0-9]|10)$/.test(value)))) {
+        (action === 'number' && /^[LR](?:[1-9]|10)$/.test(value)))) {
       void launchWorkspaceHelper(action, value);
     }
   });
@@ -769,7 +768,7 @@ async function watchAutoHide() {
     await new Promise(resolve => window.setTimeout(resolve, 150));
     const spaces = providers.outputMap.glazewm?.allWorkspaces ?? [];
     const space = spaces.find(w => findWindow(w, handle)?.id === pending.id);
-    if (!space || !/^[LR](?:[0-9]|10)$/.test(space.name)) return;
+    if (!space || !/^[LR](?:[1-9]|10)$/.test(space.name)) return;
     const result = await windowCommand(pending.id, 'set-tiling');
     if (result.code) throw new Error(result.stderr || 'Restore tiling failed');
   }
@@ -887,7 +886,7 @@ async function watchAutoHide() {
       showSpecial(false);
     }
     const name = target === plus
-      ? automaticSlots.find(id => buttons.get(id).hidden)
+      ? numbered.find(id => buttons.get(id).hidden)
       : target?.dataset.workspaceLabel;
     const workspaces = providers.outputMap.glazewm?.allWorkspaces ?? [];
     let source;

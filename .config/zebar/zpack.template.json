@@ -40,11 +40,11 @@
           },
           {
             "program": "cli",
-            "argsRegex": "^command --id [0-9a-fA-F-]{36} (?:move --workspace (?:[LR](?:[0-9]|10)|[WASDIO])|set-floating --centered|set-tiling)$"
+            "argsRegex": "^command --id [0-9a-fA-F-]{36} (?:move --workspace (?:[LR](?:[1-9]|10)|[WASDIO])|set-floating --centered|set-tiling)$"
           },
           {
             "program": "cycle",
-            "argsRegex": "^(?:--transfer|--reorder (?:[0-9]|10) (?:[0-9]|10)) [0-9a-fA-F-]{36}$"
+            "argsRegex": "^(?:--transfer|--reorder (?:[1-9]|10) (?:[1-9]|10)) [0-9a-fA-F-]{36}$"
           }
         ]
       },
