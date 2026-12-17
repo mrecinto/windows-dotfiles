@@ -1,8 +1,8 @@
 general:
   # Commands to run when the WM has started. This is useful for running a
   # script or launching another application.
-  # The resident host handles Alt+Tab and Alt+W/A/S/D/I/O without launching a process.
-  # It also handles Alt+number and Alt+tilde on the focused monitor.
+  # The resident host handles Alt+Tab and Alt+W/A/S/D/Q/E without launching a process.
+  # It also handles Alt+number and Win+Tab on the focused monitor.
   startup_commands: ['shell-exec "@CONFIG@/glazewm/scratchpad-host.exe" --scratchpad-listen']
 
   # Commands to run just before the WM is shutdown.
@@ -129,8 +129,8 @@ workspaces:
   - name: 'W'
   - name: 'S'
   - name: 'D'
-  - name: 'I'
-  - name: 'O'
+  - name: 'Q'
+  - name: 'E'
   - name: 'A'
 
 window_rules:
@@ -171,8 +171,6 @@ window_rules:
 keybindings:
   - commands: ['shell-exec "@CONFIG@/zebar/hide-bar.exe"']
     bindings: ['alt+escape']
-  - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" --close-workspace']
-    bindings: ['alt+q']
   - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" --focus-left']
     bindings: ['alt+h']
   - commands: ['move --direction left']
@@ -197,8 +195,6 @@ keybindings:
     bindings: ['alt+shift+m']
   - commands: ['toggle-floating']
     bindings: ['alt+v']
-  - commands: ['close']
-    bindings: ['alt+shift+q']
   - commands: ['wm-reload-config']
     bindings: ['alt+shift+r']
   # Pause before launching a game to release GlazeWM's global shortcuts.
@@ -206,8 +202,6 @@ keybindings:
     bindings: ['alt+shift+p']
   - commands: ['toggle-fullscreen']
     bindings: ['alt+f']
-  - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe"']
-    bindings: ['alt+e']
   - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" --stash A']
     bindings: ['alt+shift+a', 'alt+control+shift+a']
   # Send the current window to a numbered workspace.
@@ -218,10 +212,10 @@ keybindings:
     bindings: ['alt+shift+s']
   - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" --stash D']
     bindings: ['alt+shift+d']
-  - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" --stash I']
-    bindings: ['alt+shift+i']
-  - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" --stash O']
-    bindings: ['alt+shift+o']
+  - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" --stash Q']
+    bindings: ['alt+shift+q']
+  - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" --stash E']
+    bindings: ['alt+shift+e']
 
   # Move every window from the current workspace and follow it.
 @MOVE_BINDINGS@
@@ -231,7 +225,7 @@ keybindings:
     bindings: ['alt+control+s']
   - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" D']
     bindings: ['alt+control+d']
-  - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" I']
-    bindings: ['alt+control+i']
-  - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" O']
-    bindings: ['alt+control+o']
+  - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" Q']
+    bindings: ['alt+control+q']
+  - commands: ['shell-exec "@CONFIG@/glazewm/cycle-windows.exe" E']
+    bindings: ['alt+control+e']

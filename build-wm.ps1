@@ -31,7 +31,7 @@ foreach ($command in $pack.widgets[0].privileges.shellCommands) {
     }
 }
 $yaml = Get-Content -Raw -LiteralPath (Join-Path $wm 'config.template.yaml')
-# The digit row maps 1..9 and 0 to slots 1..10. Alt+tilde opens the overview.
+# The digit row maps 1..9 and 0 to slots 1..10. Win+Tab opens the overview.
 $numbered = foreach ($index in 0,1) {
     $prefix = @('L','R')[$index]
     foreach ($slot in 1..10) {
@@ -56,7 +56,9 @@ $utf8 = New-Object System.Text.UTF8Encoding($false)
 $stage = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))
 function Build-Helper([string]$Name, [string[]]$Sources, [string]$Target = 'winexe') {
     $out = Join-Path $stage.FullName $Name
-    & $csc /nologo /optimize+ /reference:System.Web.Extensions.dll "/target:$Target" "/out:$out" "$config\workspace-protocol.cs" @Sources
+    $refs = @()
+    if ($Name -eq 'hide-bar.exe') { $refs = & "$bar\playback-refs.ps1" }
+    & $csc /nologo @refs /optimize+ /reference:System.Web.Extensions.dll "/target:$Target" "/out:$out" "$config\workspace-protocol.cs" @Sources
     if ($LASTEXITCODE) { throw "Compilation failed for $Name" }
 }
 
@@ -69,7 +71,7 @@ try {
         return
     }
     Build-Helper 'watch-virtual-desktop.exe' @("$bar\watch-virtual-desktop.cs") 'exe'
-    Build-Helper 'hide-bar.exe' @("$bar\hide-bar.cs")
+    Build-Helper 'hide-bar.exe' @("$bar\hide-bar.cs", "$bar\playback.cs")
     Copy-Item "$stage\cycle-windows.exe" "$wm\scratchpad-host.exe" -Force
     foreach ($name in 'cycle','desktop','hide') {
         Copy-Item (Join-Path $stage.FullName (Split-Path $paths[$name] -Leaf)) $paths[$name] -Force

@@ -250,11 +250,11 @@ internal static partial class CycleWindows
         if (free == null) return;
         var command = "command --id " + Guid.Parse((string)workspace["id"]);
         var update = command + " update-workspace-config --name ";
-        Request(socket, token, update + free + " --bind-to-monitor " + (prefix == "L" ? 0 : 1));
+        Request(socket, token, update + free + " --bind-to-monitor " + target["bindingIndex"]);
         try { Request(socket, token, command + " move-workspace --direction " + direction); }
         catch
         {
-            Request(socket, token, update + workspace["name"] + " --bind-to-monitor " + (prefix == "L" ? 1 : 0));
+            Request(socket, token, update + workspace["name"] + " --bind-to-monitor " + source["bindingIndex"]);
             throw;
         }
         Request(socket, token, "command focus --workspace " + free);
@@ -448,53 +448,13 @@ internal static partial class CycleWindows
         catch (IOException) { return null; }
     }
 
-    // Freeze just the dialog area. Downsampling removes legible detail before
-    // we tint the background, and the original pixels are discarded immediately.
-    private static Bitmap FrostedSurface(Rectangle bounds, Color background, Color accent)
-    {
-        var surface = new Bitmap(bounds.Width, bounds.Height);
-        using (var canvas = Graphics.FromImage(surface))
-        {
-            canvas.Clear(background);
-            if (SystemInformation.HighContrast) return surface;
-            try
-            {
-                using (var sample = new Bitmap(bounds.Width, bounds.Height))
-                using (var reduced = new Bitmap(24, 11))
-                {
-                    using (var capture = Graphics.FromImage(sample))
-                        capture.CopyFromScreen(bounds.Location, System.Drawing.Point.Empty, bounds.Size);
-                    using (var blur = Graphics.FromImage(reduced))
-                    {
-                        blur.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                        blur.DrawImage(sample, 0, 0, reduced.Width, reduced.Height);
-                    }
-                    canvas.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    canvas.DrawImage(reduced, -20, -20, bounds.Width + 40, bounds.Height + 40);
-                }
-            }
-            catch (System.ComponentModel.Win32Exception) { canvas.Clear(background); }
-
-            var area = new Rectangle(System.Drawing.Point.Empty, bounds.Size);
-            using (var tint = new LinearGradientBrush(area, Color.FromArgb(166, background),
-                Color.FromArgb(209, background), 90f))
-            using (var sheen = new LinearGradientBrush(area, Color.FromArgb(50, accent),
-                Color.FromArgb(3, accent), 38f))
-            {
-                canvas.FillRectangle(tint, area);
-                canvas.FillRectangle(sheen, area);
-            }
-        }
-        return surface;
-    }
-
-    private sealed class GlassButton : Button
+    private sealed class WorkspaceButton : Button
     {
         public bool Primary;
-        public Color Accent;
+        public Color Accent, Edge, Warning;
         private bool pressed;
 
-        public GlassButton()
+        public WorkspaceButton()
         {
             FlatStyle = FlatStyle.Flat;
             FlatAppearance.BorderSize = 0;
@@ -518,24 +478,18 @@ internal static partial class CycleWindows
         protected override void OnPaint(PaintEventArgs e)
         {
             var hover = ClientRectangle.Contains(PointToClient(Cursor.Position));
-            var fill = Primary ? Accent : Color.FromArgb(hover ? 49 : 26, Color.White);
+            var fill = Primary ? Warning : hover ? Edge : Parent.BackColor;
             var g = e.Graphics;
-            // Repaint the entire rectangular buffer, including the pill corners.
-            // A transparent Button can otherwise reuse pixels from another control.
             g.Clear(Parent.BackColor);
-            if (Parent.BackgroundImage != null)
-                g.DrawImageUnscaled(Parent.BackgroundImage, -Left, -Top);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var shape = RoundedOutline(this, Height / 2 - 1))
+            using (var shape = RoundedOutline(this, Height / 5))
             using (var body = new SolidBrush(fill))
-            using (var shine = new LinearGradientBrush(ClientRectangle,
-                Color.FromArgb(pressed ? 0 : hover ? 67 : 35, Color.White),
-                Color.FromArgb(pressed ? 55 : 4, Color.Black), 90f))
-            using (var edge = new Pen(!Primary && (Focused || hover) ? Accent : Color.FromArgb(85, Color.White)))
+            using (var shade = new SolidBrush(Color.FromArgb(pressed ? 45 : 0, Color.Black)))
+            using (var line = new Pen(Primary ? (hover ? ForeColor : Warning) : (Focused || hover ? Accent : Edge), 2))
             {
                 g.FillPath(body, shape);
-                g.FillPath(shine, shape);
-                g.DrawPath(edge, shape);
+                g.FillPath(shade, shape);
+                g.DrawPath(line, shape);
             }
             TextRenderer.DrawText(g, Text, Font, ClientRectangle, ForeColor,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
@@ -553,6 +507,8 @@ internal static partial class CycleWindows
         var text = color("on_background", "#e1e4da");
         var accent = color("primary", "#a4d396");
         var onAccent = color("on_primary", "#10380c");
+        var edge = color("surface_variant", "#43483f");
+        var warning = color("error", "#ffb4ab");
 
         Func<int, int> px = value => (int)Math.Round(value * scale);
         var apps = windows.GroupBy(w => (string)w["processName"], StringComparer.OrdinalIgnoreCase)
@@ -572,18 +528,19 @@ internal static partial class CycleWindows
             ClientSize = new Size(px(388), px(176)), Font = font
         })
         {
-            var yes = new GlassButton { Primary = true, Accent = accent, Text = "Close (y)", DialogResult = DialogResult.Yes,
-                ForeColor = onAccent, Font = bold,
+            var yes = new WorkspaceButton { Primary = true, Warning = warning, Text = "Close (Y)", DialogResult = DialogResult.Yes,
+                ForeColor = background, Font = bold,
                 Bounds = new Rectangle(px(256), px(118), px(110), px(36)) };
-            var no = new GlassButton { Accent = accent, ForeColor = text, Text = "Cancel (n)", DialogResult = DialogResult.No,
+            var no = new WorkspaceButton { Accent = accent, Edge = edge, ForeColor = text, Text = "Cancel (N)", DialogResult = DialogResult.No,
                 Bounds = new Rectangle(px(132), px(118), px(116), px(36)) };
             dialog.Paint += (sender, e) =>
             {
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                using (var shape = RoundedOutline(dialog, px(20)))
-                using (var rim = new LinearGradientBrush(dialog.ClientRectangle,
-                    Color.FromArgb(155, Color.White), Color.FromArgb(48, accent), 78f))
-                using (var pen = new Pen(rim, px(2))) e.Graphics.DrawPath(pen, shape);
+                using (var shape = RoundedOutline(dialog, 10))
+                using (var pen = new Pen(edge, 2) { Alignment = PenAlignment.Inset })
+                    e.Graphics.DrawPath(pen, shape);
+                using (var divider = new Pen(edge))
+                    e.Graphics.DrawLine(divider, px(22), px(101), dialog.Width - px(22), px(101));
             };
 
             // Mirror the tab's number and distinct apps, with room for a readable summary.
@@ -591,7 +548,7 @@ internal static partial class CycleWindows
             dialog.Disposed += (sender, e) => { foreach (var icon in icons) icon.Dispose(); };
             var tab = new Panel { BackColor = accent, ForeColor = onAccent,
                 Bounds = new Rectangle(px(22), px(58), px(30 + (name.Length - 1) * 10 + icons.Length * 20), px(28)) };
-            using (var shape = RoundedOutline(tab, px(7))) tab.Region = new Region(shape);
+            using (var shape = RoundedOutline(tab, px(4))) tab.Region = new Region(shape);
             tab.Paint += (sender, e) =>
             {
                 var labelWidth = tab.Width - px(20 * icons.Length);
@@ -600,13 +557,13 @@ internal static partial class CycleWindows
                 for (int i = 0; i < icons.Length; i++)
                     e.Graphics.DrawImage(icons[i], labelWidth + px(20 * i), px(6), px(16), px(16));
             };
-            var summary = string.Join(", ", apps.Select(app => (string)app["processName"]));
+            var summary = string.Join("  ·  ", apps.Select(app => (string)app["processName"]));
             int extra = Math.Min(px(120), Math.Max(0,
                 TextRenderer.MeasureText(summary, font).Width + tab.Right + px(36) - dialog.ClientSize.Width));
             dialog.ClientSize = new Size(dialog.ClientSize.Width + extra, dialog.ClientSize.Height);
             yes.Left += extra;
             no.Left += extra;
-            using (var shape = RoundedOutline(dialog, px(20))) dialog.Region = new Region(shape);
+            using (var shape = RoundedOutline(dialog, 10)) dialog.Region = new Region(shape);
             dialog.Controls.AddRange(new Control[] { yes, no, tab, new Label {
                 BackColor = Color.Transparent, Bounds = new Rectangle(px(19), px(17), px(350), px(32)), Font = headingFont,
                 TextAlign = ContentAlignment.MiddleLeft, Text = heading
@@ -622,7 +579,7 @@ internal static partial class CycleWindows
                 dialog.Shown += (sender, e) => { clock.Start(); fade.Start(); };
                 fade.Tick += (sender, e) =>
                 {
-                    var progress = Math.Min(1, clock.Elapsed.TotalMilliseconds / 300);
+                    var progress = Math.Min(1, clock.Elapsed.TotalMilliseconds / 100);
                     dialog.Opacity = 1 - Math.Pow(1 - progress, 3);
                     if (progress >= 1) fade.Stop();
                 };
@@ -638,10 +595,6 @@ internal static partial class CycleWindows
             };
             dialog.Location = new System.Drawing.Point(monitor.X + (monitor.Width - dialog.Width) / 2,
                 monitor.Y + (monitor.Height - dialog.Height) / 2);
-            var glass = FrostedSurface(dialog.Bounds, background, accent);
-            dialog.BackgroundImageLayout = ImageLayout.None;
-            dialog.BackgroundImage = glass;
-            dialog.Disposed += (sender, e) => glass.Dispose();
             // An ignored GlazeWM window needs native keyboard focus as well as TopMost.
             using (var retry = new System.Windows.Forms.Timer { Interval = 50 })
             {
@@ -686,7 +639,7 @@ internal static partial class CycleWindows
                 var windows = new List<Dictionary<string, object>>();
                 WithScratchpadConnection((socket, token) =>
                 {
-                    // Alt+Q follows focus. Middle-click targets the exact tab even in the background.
+                    // Closing without a target follows focus. Middle-click targets the exact tab even in the background.
                     var monitors = ScratchpadMonitors(socket, token);
                     var active = monitors.SelectMany(ScratchpadChildren).FirstOrDefault(w =>
                         targetId == null ? Equals(w["hasFocus"], true) : Equals(w["id"], targetId));

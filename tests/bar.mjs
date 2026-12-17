@@ -206,4 +206,71 @@ assert.equal(vm.runInContext("buttons.has('0')", context), false);
 watcher.exit();
 await click('W');
 assert.match(commands.pop(), /--special W$/);
-console.log('Zebar routing, render batching and command allowlists passed.');
+// A playing browser may have several windows, even on different monitors.
+const browser = { type: 'window', id: 'music', processName: 'zen', handle: 20 };
+const other = { ...browser, id: 'docs', handle: 21 };
+const chat = { type: 'window', id: 'chat', processName: 'Discord', handle: 30, title: '(3) Discord' };
+wm.focusedContainer = browser;
+wm.allWorkspaces = [
+  { name: 'L1', id: 'one', parentId: 'left', isDisplayed: true, children: [other] },
+  { name: 'L2', id: 'two', parentId: 'left', children: [browser] },
+  { name: 'S', id: 's', parentId: 'left', children: [chat] },
+];
+const badge = button => button.children.at(-1).children[0].dataset;
+const audio = line => { dragWatcher.receive(line); frames.pop()(); };
+// Separate processes and windowless audio helpers both support concurrent playback.
+browser.processName = other.processName = 'ExamplePlayer';
+for (const report of [
+  'audio 70:exampleplayer:20: 71:exampleplayer:21:',
+  'audio 70:exampleplayer::20 71:exampleplayer:999:21',
+  'audio 70:exampleplayer::20,21',
+]) {
+  audio(report);
+  assert.equal(badge(strip.children[0]).playing, 'true');
+  assert.equal(badge(strip.children[1]).playing, 'true');
+}
+audio('audio 71:exampleplayer:999:21');
+assert.equal(badge(strip.children[0]).playing, 'true');
+assert.equal(badge(strip.children[1]).playing, undefined);
+browser.processName = other.processName = 'zen';
+// Process-only playback across workspaces must not mark silent windows.
+audio('audio 50:zen:21,20');
+assert.equal(badge(strip.children[0]).playing, undefined);
+assert.equal(badge(strip.children[1]).playing, undefined);
+audio('audio 50:zen:21,20:20 51:discord:999');
+assert.equal(badge(strip.children[0]).playing, undefined);
+assert.equal(badge(strip.children[1]).playing, 'true');
+assert.match(strip.children[1].title, /playing audio/);
+const toggle = elements.get('special');
+assert.equal(badge(toggle).playing, 'true');
+assert.equal(badge(toggle).badge, '3');
+wm.focusedContainer = other;
+audio('audio 50:zen:21,20:20');
+assert.equal(badge(strip.children[1]).playing, 'true');
+assert.equal(badge(toggle).playing, undefined);
+assert.equal(badge(toggle).badge, '3');
+audio('audio 50:zen:21,20:20,21');
+assert.equal(badge(strip.children[0]).playing, 'true');
+assert.equal(badge(strip.children[1]).playing, 'true');
+audio('audio 50:zen:21,20:21');
+assert.equal(badge(strip.children[0]).playing, 'true');
+assert.equal(badge(strip.children[1]).playing, undefined);
+audio('audio 50:zen:21,20:20');
+assert.equal(badge(strip.children[0]).playing, undefined);
+assert.equal(badge(strip.children[1]).playing, 'true');
+wm.allWorkspaces[1].children = [];
+wm.allWorkspaces[0].children.push(browser);
+updates.forEach(fn => fn());
+frames.pop()();
+assert.equal(badge(strip.children[0]).playing, 'true');
+audio('audio 50:zen:21,20');
+assert.equal(badge(strip.children[0]).playing, 'true');
+audio('audio');
+assert.equal(badge(strip.children[0]).playing, undefined);
+assert.doesNotMatch(strip.children[0].title, /playing audio/);
+audio('audio 50:zen:20');
+assert.equal(badge(strip.children[0]).playing, 'true');
+dragWatcher.exit();
+frames.pop()();
+assert.equal(badge(strip.children[0]).playing, undefined);
+console.log('Zebar routing, playback badges, render batching and command allowlists passed.');

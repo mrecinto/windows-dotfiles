@@ -7,7 +7,7 @@
   --surface-tint: #a4d396;
   --error: #ffb4ab;
   color: var(--on-background);
-  font: 16px "JetBrainsMono NFM", "JetBrainsMono Nerd Font Mono", "Cascadia Mono", monospace;
+  font: 17px "JetBrainsMono NFM", "JetBrainsMono Nerd Font Mono", "Cascadia Mono", monospace;
 }
 body { margin: 0; overflow: hidden; }
 [hidden] { display: none !important; }
@@ -16,7 +16,7 @@ body { margin: 0; overflow: hidden; }
   display: grid;
   grid-template-columns: minmax(max-content, 1fr) minmax(0, max-content) minmax(max-content, 1fr);
   align-items: center;
-  height: 36px;
+  height: 100vh;
   padding: 0 16px;
   gap: 14px;
   background: linear-gradient(
@@ -60,9 +60,9 @@ button {
   color: inherit;
   background: transparent;
   border: 1px solid transparent;
-  min-width: 30px;
+  min-width: 32px;
   padding: 0 7px;
-  height: 28px;
+  height: calc(100vh - 8px);
   border-radius: 4px;
   cursor: pointer;
 }
@@ -105,7 +105,7 @@ button.drop-target {
   outline: 2px solid var(--surface-tint);
   outline-offset: 1px;
 }
-#new-workspace { font-size: 20px; line-height: 1; }
+#new-workspace { font-size: 22px; line-height: 1; }
 #theme-toggle { font-family: "Segoe UI Symbol", sans-serif; }
 #theme-toggle:disabled { cursor: default; opacity: 0.6; }
 #special-group {
@@ -141,7 +141,7 @@ button.drop-target {
 }
 #special-workspaces {
   gap: 2px;
-  font-size: 14px;
+  font-size: 15px;
 }
 #special-workspaces button { min-width: 24px; padding: 0 5px; }
 .bar:has(#special[aria-expanded="true"]) #focused-window { visibility: hidden; }
@@ -188,9 +188,9 @@ button.drop-target {
   pointer-events: none;
 }
 .app-icons > :not(small) {
-  width: 16px;
-  height: 16px;
-  line-height: 16px;
+  width: 18px;
+  height: 18px;
+  line-height: 18px;
   border-radius: 3px;
 }
 .app-icon > span { background: color-mix(in srgb, currentColor 15%, transparent); }
@@ -225,4 +225,18 @@ button.drop-target {
   right: -3px;
   min-width: 7px;
   height: 7px;
+}
+
+/* Leave the upper-right corner free for unread counts. */
+.app-icon[data-playing]::before {
+  content: "";
+  position: absolute;
+  z-index: 1;
+  left: -4px;
+  bottom: -4px;
+  width: 13px;
+  height: 13px;
+  filter: drop-shadow(0 0 1px #000) drop-shadow(0 1px 1px #000);
+  background: center / contain no-repeat
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23fff' d='M1 6h3l4-4v12l-4-4H1z'/%3E%3Cpath d='M10 5a4 4 0 0 1 0 6m2-8a7 7 0 0 1 0 10' stroke='%23fff' stroke-width='1.6' fill='none'/%3E%3C/svg%3E");
 }

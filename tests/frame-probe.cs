@@ -132,13 +132,38 @@ internal static partial class CycleWindows
                     if (GetForegroundWindow() == frame.Handle || !IsWindowVisible(frame.Handle))
                         throw new Exception("Unexpected frame visibility or activation.");
                     CheckColor(area, color);
+                    // A cached first frame would pass the visibility check above.
+                    color = Color.FromArgb(255 - color.R, 255 - color.G, 255 - color.B);
+                    tile.BackColor = color;
+                    tile.Refresh();
+                    DwmFlush();
+                    System.Threading.Thread.Sleep(35);
+                    CheckColor(area, color);
                     value = 0;
                     DwmSetWindowAttribute(tile.Handle, 13, ref value, sizeof(int));
                     DwmFlush();
                 }
             }
+            using (var backdrop = new ScratchpadBackdrop(area, false, IntPtr.Zero,
+                new Rectangle[0], new[] { tile.Handle }))
+            {
+                backdrop.TrackScratchpadWindows("A", new List<Dictionary<string, object>> {
+                    new Dictionary<string, object> { { "handle", tile.Handle.ToInt64() } }
+                });
+                backdrop.Show();
+                backdrop.Update();
+                int cloak = 1;
+                DwmSetWindowAttribute(tile.Handle, 13, ref cloak, sizeof(int));
+                backdrop.PositionBehindWorkspace();
+                tile.BackColor = Color.Red;
+                tile.Refresh();
+                DwmFlush();
+                System.Threading.Thread.Sleep(50);
+                if (Presented(tile.Handle)) throw new Exception("Backdrop source was not cloaked.");
+                CheckColor(area, Color.FromArgb(255 - BackdropDim, 0, 0));
+            }
         }
-        Console.WriteLine("Test tile remained visible during cloaking. Median setup {0:F2} ms",
+        Console.WriteLine("Test tile updated while cloaked. Median setup {0:F2} ms",
             samples.OrderBy(x => x).ElementAt(samples.Length / 2));
     }
 }

@@ -301,7 +301,7 @@ internal static partial class CycleWindows
     private static int? ShortcutSlot(int key)
     {
         if (key == 9) return -1; // Alt+Tab
-        if (key == 0xC0) return 0; // Alt+tilde
+        if (key == 0xC0) return 0; // Win+backtick or Alt+backtick
         if (key == '0') return SlotCount;
         if (key >= '1' && key <= '9') return key - '0';
         return null;
@@ -324,9 +324,43 @@ internal static partial class CycleWindows
         private struct SwitchRequest
         {
             public int Slot;
+            public bool RecentSpecial;
+            public PickerGesture Gesture;
+            public bool PickWindow { get { return Gesture != null; } }
             public string WorkspaceId;
             public Overview Source;
             public string Side; // Keyboard shortcuts use the focused monitor.
+        }
+
+        // Special workspaces can move between monitors. Seed from GlazeWM's
+        // per-monitor order, then keep one history across both displays.
+        private static readonly List<string> specialHistory = new List<string>();
+
+        internal static string PreviousSpecial(Dictionary<string, object>[] monitors)
+        {
+            var active = monitors.SelectMany(ScratchpadChildren).FirstOrDefault(w => Equals(w["hasFocus"], true));
+            if (active == null) return null;
+            var current = (string)active["name"];
+            var available = new List<string>();
+            foreach (var monitor in monitors.OrderByDescending(m => Equals(m["hasFocus"], true)))
+            {
+                var children = ScratchpadChildren(monitor).ToDictionary(w => (string)w["id"]);
+                foreach (string id in (object[])monitor["childFocusOrder"])
+                {
+                    Dictionary<string, object> workspace;
+                    if (!children.TryGetValue(id, out workspace)) continue;
+                    var name = (string)workspace["name"];
+                    if (IsSpecialWorkspace(name) && ScratchpadChildren(workspace).Any()) available.Add(name);
+                }
+            }
+            lock (specialHistory)
+            {
+                specialHistory.RemoveAll(name => !available.Contains(name));
+                foreach (var name in available)
+                    if (!specialHistory.Contains(name)) specialHistory.Add(name);
+                if (specialHistory.Remove(current)) specialHistory.Insert(0, current);
+                return specialHistory.FirstOrDefault(name => name != current);
+            }
         }
 
         // The keyboard hook must never wait on IPC. Keep rapid Alt presses in order.
@@ -346,7 +380,8 @@ internal static partial class CycleWindows
                         lock (recentWorkspaceLock)
                         {
                             if (!workspaceInputEnabled || token.IsCancellationRequested) continue;
-                            if (slot != 0 && overview != null) BeginInvoke(new Action(() => { if (overview != null) overview.Close(); }));
+                            if (!request.PickWindow && picker != null) BeginInvoke(new Action(() => { if (picker != null) picker.Close(); }));
+                            if ((request.PickWindow || request.RecentSpecial || slot != 0) && overview != null) BeginInvoke(new Action(() => { if (overview != null) overview.Close(); }));
                             if (slot < 0 && CloseBackdropOnForegroundMonitor()) continue;
                             session.Run(token, (socket, timeout) =>
                             {
@@ -358,7 +393,9 @@ internal static partial class CycleWindows
                                     var monitor = monitors.FirstOrDefault(m =>
                                         request.Side == null ? Equals(m["hasFocus"], true) : Prefix(m) == request.Side);
                                     if (monitor == null) return;
-                                    if (request.WorkspaceId != null)
+                                    if (request.RecentSpecial) special = PreviousSpecial(monitors);
+                                    else if (request.PickWindow) OpenPicker(socket, timeout, monitor, request.Gesture);
+                                    else if (request.WorkspaceId != null)
                                     {
                                         var target = Overview.Entries(monitor, monitors)
                                             .FirstOrDefault(w => Equals(w["id"], request.WorkspaceId));
@@ -421,6 +458,123 @@ internal static partial class CycleWindows
                 }
             }
             catch (OperationCanceledException) { }
+        }
+
+        private volatile Overview picker;
+        private PickerGesture heldPicker;
+
+        private sealed class PickerGesture
+        {
+            public int Steps = 1;
+            public volatile bool Released;
+        }
+
+        // Pass our replay of native Win+Tab through the hook exactly once.
+        private const int TaskViewTag = 0x475457;
+        private async void OpenTaskView()
+        {
+            for (int i = 0; i < 200; i++)
+            {
+                await Task.Delay(15);
+                if (IsDisposed || !workspaceInputEnabled) return;
+                if (capturedKeys.Contains(9) || GetAsyncKeyState(0x10) < 0 ||
+                    GetAsyncKeyState(0x5B) < 0 || GetAsyncKeyState(0x5C) < 0) continue;
+                if (GetAsyncKeyState(0x11) < 0 || GetAsyncKeyState(0x12) < 0) return;
+                var tag = new UIntPtr(TaskViewTag);
+                keybd_event(0x5B, 0x5B, 1, tag);
+                keybd_event(9, 0x0F, 0, tag);
+                keybd_event(9, 0x0F, 2, tag);
+                keybd_event(0x5B, 0x5B, 3, tag);
+                return;
+            }
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindowAsync(IntPtr window, int command);
+
+        private static void RunWindowAction(string workspaceId, string windowId, bool close)
+        {
+            try
+            {
+                WithScratchpadConnection((socket, token) =>
+                {
+                    var current = ScratchpadMonitors(socket, token).SelectMany(ScratchpadChildren)
+                        .FirstOrDefault(w => Equals(w["id"], workspaceId) && Equals(w["hasFocus"], true));
+                    if (current == null) return;
+                    var windows = new List<Dictionary<string, object>>();
+                    CollectWindows(current, windows, true);
+                    var target = windows.FirstOrDefault(w => Equals(w["id"], windowId));
+                    if (target == null) return;
+                    if (close)
+                    {
+                        ScratchpadWindowCommand(socket, token, target, "close");
+                        return;
+                    }
+                    FocusPickerWindow(socket, token, target);
+                });
+            }
+            catch (Exception error) { LogScratchpadError(error); }
+        }
+
+        private static void FocusPickerWindow(ClientWebSocket socket, CancellationToken token,
+            Dictionary<string, object> target)
+        {
+            var handle = new IntPtr(Convert.ToInt64(target["handle"]));
+            if (Equals(((Dictionary<string, object>)target["state"])["type"], "minimized"))
+                ShowWindowAsync(handle, 9); // SW_RESTORE preserves the previous layout.
+            Request(socket, token, "command focus --container-id " + Guid.Parse((string)target["id"]));
+            ActivateWindow(handle);
+        }
+
+        private void OpenPicker(ClientWebSocket socket, CancellationToken token,
+            Dictionary<string, object> monitor, PickerGesture gesture)
+        {
+            var workspace = ScratchpadChildren(monitor).FirstOrDefault(w => Equals(w["hasFocus"], true));
+            if (workspace == null) return;
+            var workspaceId = (string)workspace["id"];
+            var windows = PickerWindows(workspace);
+            if (windows.Length == 0) return;
+            int start = Equals(windows[0]["hasFocus"], true) ? 0 : -1;
+            if (gesture.Released)
+            {
+                var target = windows[(start + gesture.Steps) % windows.Length];
+                if (!Equals(target["hasFocus"], true))
+                    FocusPickerWindow(socket, token, target);
+                return;
+            }
+            BeginInvoke(new Action(() =>
+            {
+                if (!workspaceInputEnabled) return;
+                if (gesture.Released)
+                {
+                    var target = windows[(start + gesture.Steps) % windows.Length];
+                    Task.Run(() => RunWindowAction(workspaceId, (string)target["id"], false));
+                }
+                else if (heldPicker == gesture)
+                    ShowPicker(monitor, workspaceId, gesture, start + gesture.Steps);
+            }));
+        }
+
+        private void ShowPicker(Dictionary<string, object> monitor, string workspaceId, PickerGesture gesture, int steps)
+        {
+            var view = new Overview(monitor, workspaceId: workspaceId);
+            view.Advance(steps);
+            picker = view;
+            view.FormClosed += (s, e) =>
+            {
+                if (heldPicker == gesture) heldPicker = null;
+                if (picker == view) picker = null;
+            };
+            Action<string, bool> run = (id, close) =>
+            {
+                view.Close();
+                Task.Run(() => RunWindowAction(workspaceId, id, close));
+            };
+            view.Chosen += id => run(id, false);
+            view.CloseRequested += id => run(id, true);
+            view.Show();
+            ActivateWindow(view.Handle);
+            view.WatchLayout(Prefix(monitor));
         }
 
         private void ToggleOverview(Dictionary<string, object> monitor, Dictionary<string, object>[] monitors)
@@ -495,19 +649,70 @@ internal static partial class CycleWindows
         {
             const int altDown = 0x20, keyUp = 0x80;
             var vk = code >= 0 ? Marshal.ReadInt32(key) : 0;
+            if (heldPicker != null && (vk == 0x5B || vk == 0x5C) &&
+                (Marshal.ReadInt32(key, 8) & keyUp) != 0 && GetAsyncKeyState(vk == 0x5B ? 0x5C : 0x5B) >= 0)
+            {
+                var gesture = heldPicker;
+                heldPicker = null;
+                gesture.Released = true;
+                if (picker != null)
+                {
+                    var view = picker;
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (view != picker) return;
+                        if (workspaceInputEnabled) view.AcceptSelection();
+                        else view.Close();
+                    }));
+                }
+            }
+            if (vk == 0x1B && heldPicker != null && picker == null &&
+                (Marshal.ReadInt32(key, 8) & keyUp) == 0)
+            {
+                heldPicker = null;
+                return new IntPtr(1);
+            }
             var slot = ShortcutSlot(vk);
             if (slot.HasValue)
             {
                 var flags = Marshal.ReadInt32(key, 8);
+                if (vk == 9 && (flags & 0x10) != 0 && Marshal.ReadIntPtr(key, 16).ToInt64() == TaskViewTag)
+                    return CallNextHookEx(IntPtr.Zero, code, message, key);
                 if (capturedKeys.Contains(vk))
                 {
                     if ((flags & keyUp) != 0) capturedKeys.Remove(vk);
                     return new IntPtr(1);
                 }
+                if ((vk == 9 || vk == 0xC0) && workspaceInputEnabled && (flags & (altDown | keyUp)) == 0 &&
+                    GetAsyncKeyState(0x11) >= 0 && (GetAsyncKeyState(0x5B) < 0 || GetAsyncKeyState(0x5C) < 0))
+                {
+                    if (vk == 9)
+                    {
+                        if (GetAsyncKeyState(0x10) < 0) BeginInvoke(new Action(OpenTaskView));
+                        else if (!switches.TryAdd(new SwitchRequest { Slot = 0 }))
+                            return CallNextHookEx(IntPtr.Zero, code, message, key);
+                    }
+                    else if (GetAsyncKeyState(0x10) < 0)
+                        return CallNextHookEx(IntPtr.Zero, code, message, key);
+                    else if (heldPicker == null)
+                    {
+                        var gesture = new PickerGesture();
+                        if (!switches.TryAdd(new SwitchRequest { Gesture = gesture }))
+                            return CallNextHookEx(IntPtr.Zero, code, message, key);
+                        heldPicker = gesture;
+                    }
+                    else if (picker != null) picker.Advance(1);
+                    else heldPicker.Steps++;
+                    capturedKeys.Add(vk);
+                    // Mask the standalone Win release so Start does not cover the previews.
+                    keybd_event(0xE8, 0, 0, UIntPtr.Zero);
+                    keybd_event(0xE8, 0, 2, UIntPtr.Zero);
+                    return new IntPtr(1);
+                }
                 if (workspaceInputEnabled && (flags & (altDown | keyUp)) == altDown &&
                     GetAsyncKeyState(0x10) >= 0 && GetAsyncKeyState(0x11) >= 0 &&
                     GetAsyncKeyState(0x5B) >= 0 && GetAsyncKeyState(0x5C) >= 0 &&
-                    switches.TryAdd(new SwitchRequest { Slot = slot.Value }))
+                    switches.TryAdd(new SwitchRequest { Slot = slot.Value, RecentSpecial = slot == 0 }))
                 {
                     capturedKeys.Add(vk);
                     return new IntPtr(1);
@@ -534,7 +739,7 @@ internal static partial class CycleWindows
                     if (!GetPhysicalCursorPos(out position)) continue;
                     var moved = position.X != previousPosition.X || position.Y != previousPosition.Y;
                     previousPosition = position;
-                    if (!workspaceInputEnabled || overview != null || MouseButtonHeld())
+                    if (!workspaceInputEnabled || overview != null || picker != null || MouseButtonHeld())
                     {
                         previousForeground = previousTarget = previousMonitor = IntPtr.Zero;
                         continue;
@@ -604,7 +809,7 @@ internal static partial class CycleWindows
 
             // A click, keyboard focus change, or further pointer motion can supersede the query.
             Point cursor;
-            if (token.IsCancellationRequested || !workspaceInputEnabled || overview != null || MouseButtonHeld() ||
+            if (token.IsCancellationRequested || !workspaceInputEnabled || overview != null || picker != null || MouseButtonHeld() ||
                 GetForegroundWindow() != foreground || !GetPhysicalCursorPos(out cursor) ||
                 GetAncestor(WindowFromPoint(cursor), 2) != target || MonitorFromPoint(cursor, 0) != monitor)
                 return;
@@ -652,11 +857,14 @@ internal static partial class CycleWindows
                             timeout.CancelAfter(TimeSpan.FromSeconds(3));
                             await events.ConnectAsync(GlazeEndpoint, timeout.Token).ConfigureAwait(false);
                             Request(events, timeout.Token,
-                                "sub -e pause_changed application_exiting focus_changed workspace_activated workspace_updated workspace_deactivated monitor_removed");
+                                "sub -e pause_changed application_exiting focus_changed workspace_activated workspace_updated workspace_deactivated monitor_removed monitor_added monitor_updated");
                             await queries.ConnectAsync(GlazeEndpoint, timeout.Token).ConfigureAwait(false);
                             paused = Equals(Request(queries, timeout.Token, "query paused")["data"], true);
                             workspaceInputEnabled = !paused;
+                            SyncDesktopBindings(queries, timeout.Token);
                             var monitors = ScratchpadMonitors(queries, timeout.Token);
+                            RememberWindow(monitors);
+                            PreviousSpecial(monitors);
                             UpdateSpecialWorkspaceBars(monitors);
                             if (!paused) CompactWorkspaces(queries, timeout.Token, monitors);
                         }
@@ -675,7 +883,11 @@ internal static partial class CycleWindows
                                     paused = Equals(Request(queries, timeout.Token, "query paused")["data"], true);
                                     workspaceInputEnabled = !paused;
                                 }
+                                if (Convert.ToString(data["eventType"]).StartsWith("monitor_"))
+                                    SyncDesktopBindings(queries, timeout.Token);
                                 var monitors = ScratchpadMonitors(queries, timeout.Token);
+                                RememberWindow(monitors);
+                                PreviousSpecial(monitors);
                                 UpdateSpecialWorkspaceBars(monitors);
                                 if (!paused && !Equals(data["eventType"], "focus_changed"))
                                     CompactWorkspaces(queries, timeout.Token, monitors);
@@ -706,7 +918,7 @@ internal static partial class CycleWindows
                 if (!workspaceInputEnabled) return;
                 int slot = message.WParam.ToInt32();
                 string side = ((char)message.LParam.ToInt32()).ToString();
-                // As with Alt+tilde, zero requests the overview, never a workspace named zero.
+                // As with Win+Tab, zero requests the overview, never a workspace named zero.
                 if (slot >= 0 && slot <= SlotCount && (side == "L" || side == "R") &&
                     switches.TryAdd(new SwitchRequest { Slot = slot, Side = side }))
                     message.Result = new IntPtr(1);
@@ -908,9 +1120,10 @@ internal static partial class CycleWindows
                     var liveBackdrop = game != IntPtr.Zero;
                     var frames = liveBackdrop ? VisibleWorkspaceFrames(displayed, game, bounds) : new Rectangle[0];
                     var display = new IntPtr(Convert.ToInt64(monitor["handle"]));
-                    backdrop = new ScratchpadBackdrop(bounds, liveBackdrop, display, frames);
+                    backdrop = new ScratchpadBackdrop(bounds, liveBackdrop, display, frames,
+                        liveBackdrop ? null : WorkspaceHandles(displayed));
                     backdrop.TrackScratchpadWindows(name, windows, true);
-                    // Paint the captured workspace before GlazeWM hides the real windows.
+                    // Present the backdrop before GlazeWM hides the real windows.
                     backdrop.Show();
                     backdrop.Update();
                     DwmFlush();
@@ -1158,10 +1371,95 @@ internal static partial class CycleWindows
         return (Dictionary<string, object>)response[key];
     }
 
-    private static Dictionary<string, object>[] ScratchpadMonitors(ClientWebSocket socket, CancellationToken token)
+    // Windows Mixed Reality stacks its virtual desktops above the primary screen.
+    private static bool HeadsetDisplay(Dictionary<string, object> m)
+    {
+        return Equals(m["hardwareId"], "Default_Monitor") && Convert.ToInt32(m["y"]) < 0;
+    }
+
+    private static Dictionary<string, object>[] AllDisplays(ClientWebSocket socket, CancellationToken token)
     {
         var data = (Dictionary<string, object>)Request(socket, token, "query monitors")["data"];
-        return ((object[])data["monitors"]).Cast<Dictionary<string, object>>().ToArray();
+        var all = ((object[])data["monitors"]).Cast<Dictionary<string, object>>().ToArray();
+        for (int i = 0; i < all.Length; i++) all[i]["bindingIndex"] = i;
+        return all;
+    }
+
+    private static Dictionary<string, object>[] ScratchpadMonitors(ClientWebSocket socket, CancellationToken token)
+    {
+        return AllDisplays(socket, token).Where(m => !HeadsetDisplay(m)).ToArray();
+    }
+
+    private static void SyncDesktopBindings(ClientWebSocket socket, CancellationToken token)
+    {
+        var all = AllDisplays(socket, token);
+        var physical = all.Where(m => !HeadsetDisplay(m)).OrderBy(m => Convert.ToInt32(m["x"])).ToArray();
+        if (physical.Length != 2) return;
+        var path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.yaml");
+        var yaml = File.ReadAllText(path);
+        var newline = yaml.Contains("\r\n") ? "\r\n" : "\n";
+        var slots = new List<string>();
+        foreach (var m in all.Where(HeadsetDisplay))
+            slots.Add("  - name: 'VR" + m["bindingIndex"] + "'" + newline + "    bind_to_monitor: " + m["bindingIndex"]);
+        var updated = System.Text.RegularExpressions.Regex.Replace(yaml,
+            @"(?m)^  - name: 'VR\d+'\r?\n    bind_to_monitor: \d+\r?\n", "");
+        updated = System.Text.RegularExpressions.Regex.Replace(updated,
+            @"(?m)^(  - name: '([LR])\d+'\r?\n    bind_to_monitor: )\d+",
+            match => match.Groups[1].Value + physical[match.Groups[2].Value == "L" ? 0 : 1]["bindingIndex"]);
+        if (slots.Count > 0)
+            updated = updated.Replace("  - name: 'L1'", string.Join(newline, slots) + newline + "  - name: 'L1'");
+        if (updated != yaml)
+        {
+            var temp = path + ".display.tmp";
+            File.WriteAllText(temp, updated);
+            File.Replace(temp, path, null);
+            Request(socket, token, "command wm-reload-config");
+        }
+
+        // Reloading changes future assignments, but leaves existing workspaces in place.
+        var virtualScreens = all.Where(HeadsetDisplay).ToArray();
+        if (virtualScreens.Length == 0) return;
+        var original = physical.Where(m => Equals(m["hasFocus"], true))
+            .SelectMany(ScratchpadChildren).FirstOrDefault(w => Equals(w["isDisplayed"], true));
+        var restore = false;
+        try
+        {
+            foreach (var screen in virtualScreens)
+            {
+                if (ScratchpadChildren(screen).Any(w => ((string)w["name"]).StartsWith("VR"))) continue;
+                var slot = virtualScreens.Select(m => "VR" + m["bindingIndex"])
+                    .FirstOrDefault(n => !all.Any(m => WorkspaceOnMonitor(m, n) != null));
+                if (slot == null) break;
+                restore = true;
+                Request(socket, token, "command focus --workspace " + slot);
+                all = AllDisplays(socket, token);
+            }
+            var displaced = all.Where(HeadsetDisplay).SelectMany(ScratchpadChildren)
+                .Where(w => IsLocal((string)w["name"]) || IsSpecialWorkspace((string)w["name"]))
+                .OrderBy(w => (string)w["name"]).ToArray();
+            foreach (var workspace in displaced)
+            {
+                var name = (string)workspace["name"];
+                for (int hop = 0; hop <= virtualScreens.Length; hop++)
+                {
+                    var source = all.FirstOrDefault(m => WorkspaceOnMonitor(m, name) != null);
+                    if (source == null) break;
+                    var direction = HeadsetDisplay(source) ? "down" :
+                        name.StartsWith("R") && Equals(source["id"], physical[0]["id"]) ? "right" : null;
+                    if (direction == null) break;
+                    restore = true;
+                    Request(socket, token, "command --id " + Guid.Parse((string)workspace["id"]) +
+                        " move-workspace --direction " + direction);
+                    all = AllDisplays(socket, token);
+                }
+            }
+        }
+        finally
+        {
+            if (restore && original != null && !all.Where(m => Equals(m["hasFocus"], true))
+                .SelectMany(ScratchpadChildren).Any(w => Equals(w["id"], original["id"]) && Equals(w["isDisplayed"], true)))
+                Request(socket, token, "command focus --workspace " + original["name"]);
+        }
     }
 
     private static IEnumerable<Dictionary<string, object>> ScratchpadChildren(Dictionary<string, object> parent)
@@ -1386,6 +1684,7 @@ internal static partial class CycleWindows
 
     private sealed class ScratchpadBackdrop : Form
     {
+        private readonly SwitchFrame mirror;
         private readonly DesktopSnapshot desktop;
         private readonly Rectangle barMask;
         private readonly Bitmap snapshot;
@@ -1397,7 +1696,8 @@ internal static partial class CycleWindows
         public event Action<string> WorkspaceRequested;
         public event Action DismissRequested;
 
-        public ScratchpadBackdrop(Rectangle bounds, bool liveBackdrop, IntPtr display, Rectangle[] workspaceFrames)
+        public ScratchpadBackdrop(Rectangle bounds, bool liveBackdrop, IntPtr display, Rectangle[] workspaceFrames,
+            IntPtr[] sources = null)
         {
             compositeBackdrop = liveBackdrop;
             FormBorderStyle = FormBorderStyle.None;
@@ -1406,7 +1706,19 @@ internal static partial class CycleWindows
             ShowInTaskbar = false;
             Bounds = bounds;
             BackColor = Color.Black;
-            if (compositeBackdrop)
+            // DWM keeps the original windows live under a translucent, clickable dimmer.
+            if (sources != null && sources.Length != 0)
+            {
+                mirror = new SwitchFrame(bounds, sources);
+                if (!IsWindowVisible(mirror.Handle))
+                {
+                    mirror.Dispose();
+                    mirror = null;
+                }
+            }
+            if (mirror != null)
+                Opacity = BackdropDim / 255.0;
+            else if (compositeBackdrop)
             {
                 snapshot = CaptureWorkspaceBackdrop(bounds, workspaceFrames);
             }
@@ -1558,6 +1870,8 @@ internal static partial class CycleWindows
                 : previous == anchor;
             if (!alreadyPlaced)
                 SetWindowPos(Handle, anchor, 0, 0, 0, 0, reorderOnly);
+            if (mirror != null && GetWindow(mirror.Handle, previousWindow) != Handle)
+                SetWindowPos(mirror.Handle, Handle, 0, 0, 0, 0, reorderOnly);
         }
 
         private static bool IsTopmost(IntPtr window)
@@ -1570,6 +1884,7 @@ internal static partial class CycleWindows
             if (disposing)
             {
                 stackTimer.Dispose();
+                if (mirror != null) mirror.Dispose();
                 if (desktop != null) desktop.Dispose();
                 if (snapshot != null) snapshot.Dispose();
             }

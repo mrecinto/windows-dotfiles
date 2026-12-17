@@ -14,20 +14,49 @@ internal static partial class CycleWindows
     // Follow the last-focused branch through nested splits, skipping minimized windows.
     private static Node OverviewWindow(Node node)
     {
-        if (Equals(node["type"], "window"))
-            return Equals(((Node)node["state"])["type"], "minimized") ? null : node;
+        return FocusOrder(node).FirstOrDefault(w => !Equals(((Node)w["state"])["type"], "minimized"));
+    }
 
-        var order = (object[])node["childFocusOrder"];
-        foreach (var child in ScratchpadChildren(node).OrderBy(item =>
+    // Remember actual focus across split boundaries. A split's childFocusOrder
+    // only records which branch was visited last.
+    private static readonly List<string> recentWindows = new List<string>();
+
+    private static void RememberWindow(Node[] monitors)
+    {
+        var windows = new List<Node>();
+        foreach (var monitor in monitors) CollectWindows(monitor, windows, true);
+        var focused = windows.FirstOrDefault(w => Equals(w["hasFocus"], true));
+        var live = new HashSet<string>(windows.Select(w => (string)w["id"]));
+        lock (recentWindows)
         {
-            int index = Array.IndexOf(order, item["id"]);
-            return index < 0 ? int.MaxValue : index;
-        }))
-        {
-            var window = OverviewWindow(child);
-            if (window != null) return window;
+            recentWindows.RemoveAll(id => !live.Contains(id));
+            if (focused == null) return;
+            var idFocused = (string)focused["id"];
+            recentWindows.Remove(idFocused);
+            recentWindows.Insert(0, idFocused);
         }
-        return null;
+    }
+
+    private static IEnumerable<Node> FocusOrder(Node node)
+    {
+        if (Equals(node["type"], "window")) return new[] { node };
+        var order = (object[])node["childFocusOrder"];
+        return ScratchpadChildren(node).OrderBy(child =>
+        {
+            int index = Array.IndexOf(order, child["id"]);
+            return index < 0 ? int.MaxValue : index;
+        }).SelectMany(FocusOrder);
+    }
+
+    private static Node[] PickerWindows(Node workspace)
+    {
+        lock (recentWindows)
+            return FocusOrder(workspace).OrderBy(w =>
+            {
+                if (Equals(w["hasFocus"], true)) return -1;
+                int index = recentWindows.IndexOf((string)w["id"]);
+                return index < 0 ? int.MaxValue : index;
+            }).ToArray();
     }
 
     private sealed partial class Overview : Form
@@ -147,10 +176,22 @@ internal static partial class CycleWindows
 
         private readonly bool dragging;
 
-        public Overview(Node monitor, Node[] monitors = null, bool dragging = false)
+        private readonly string workspaceId;
+
+        private Node[] CardEntries(Node monitor, Node[] monitors)
+        {
+            if (workspaceId == null) return Entries(monitor, monitors);
+            var workspace = ScratchpadChildren(monitor).FirstOrDefault(w =>
+                Equals(w["id"], workspaceId) && Equals(w["hasFocus"], true));
+            if (workspace == null) return null;
+            return PickerWindows(workspace);
+        }
+
+        public Overview(Node monitor, Node[] monitors = null, bool dragging = false, string workspaceId = null)
         {
             this.dragging = dragging;
-            Text = WorkspaceProtocol.OverviewTitle;
+            this.workspaceId = workspaceId;
+            Text = workspaceId == null ? WorkspaceProtocol.OverviewTitle : "GlazeWM Window Picker";
             AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
@@ -167,20 +208,20 @@ internal static partial class CycleWindows
             onAccent = color("on_primary", "#10380c");
             error = color("error", "#ffb4ab");
             edge = color("surface_variant", "#43483f");
-            Arrange(Entries(monitor, monitors ?? new[] { monitor }));
+            Arrange(CardEntries(monitor, monitors ?? new[] { monitor }));
         }
 
         private void Arrange(Node[] latest)
         {
             hoverClose = -1;
             spaces = latest;
-            selected = Math.Max(0, Array.FindIndex(spaces, w => Equals(w["isDisplayed"], true)));
+            selected = Math.Max(0, Array.FindIndex(spaces, w => Equals(w[workspaceId == null ? "isDisplayed" : "hasFocus"], true)));
             cards = new Rectangle[spaces.Length];
             labels = new string[spaces.Length];
             gap = Math.Max(12, Math.Min(Width, Height) / 45);
             caption = gap + 18;
-            numberedCount = spaces.Count(w => IsLocal((string)w["name"]));
-            freeSlot = AutomaticSlots.Except(spaces.Take(numberedCount)
+            numberedCount = workspaceId != null ? spaces.Length : spaces.Count(w => IsLocal((string)w["name"]));
+            freeSlot = workspaceId != null ? 0 : AutomaticSlots.Except(spaces.Take(numberedCount)
                 .Select(w => int.Parse(((string)w["name"]).Substring(1)))).FirstOrDefault();
             int specialCount = spaces.Length - numberedCount;
             int columns = Math.Max(1, (int)Math.Ceiling(Math.Sqrt(numberedCount)));
@@ -222,7 +263,7 @@ internal static partial class CycleWindows
             foreach (var space in workspaces)
             {
                 yield return space["id"];
-                yield return space["name"];
+                yield return Equals(space["type"], "window") ? space["title"] : space["name"];
                 var windows = new List<Node>();
                 CollectWindows(space, windows, true);
                 foreach (var window in windows)
@@ -254,9 +295,10 @@ internal static partial class CycleWindows
                         {
                             var monitors = ScratchpadMonitors(socket, timeout);
                             var monitor = monitors.FirstOrDefault(m => Prefix(m) == side);
-                            if (monitor != null) latest = Entries(monitor, monitors);
+                            if (monitor != null) latest = CardEntries(monitor, monitors);
                         }));
-                        if (stop.IsCancellationRequested || switching || latest == null) return;
+                        if (stop.IsCancellationRequested || switching) return;
+                        if (latest == null) { Close(); return; }
                         if (MouseButtons != MouseButtons.None || LayoutValues(spaces).SequenceEqual(LayoutValues(latest))) continue;
                         var previous = spaces.Length == 0 ? null : spaces[selected]["id"];
                         Arrange(latest);
@@ -277,6 +319,16 @@ internal static partial class CycleWindows
             previews.Clear();
             for (int i = 0; i < spaces.Length; i++)
             {
+                if (workspaceId != null)
+                {
+                    var window = spaces[i];
+                    bool minimized = Equals(((Node)window["state"])["type"], "minimized");
+                    labels[i] = window["processName"] + (minimized ? " (minimized)" : "") + "  ·  " + window["title"];
+                    var body = cards[i];
+                    body.Offset(0, caption);
+                    AddPreview(PreviewBounds(window), window, body);
+                    continue;
+                }
                 var windows = new List<Node>();
                 CollectWindows(spaces[i], windows, true);
                 var visible = windows.Where(w => !Equals(((Node)w["state"])["type"], "minimized")).ToArray();
@@ -363,7 +415,7 @@ internal static partial class CycleWindows
                         TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
                 }
                 if (cards.Length == 0)
-                    TextRenderer.DrawText(g, "No open numbered workspaces", font, ClientRectangle, ForeColor,
+                    TextRenderer.DrawText(g, workspaceId == null ? "No open numbered workspaces" : "No windows on this workspace", font, ClientRectangle, ForeColor,
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 for (int i = 0; i < cards.Length; i++)
                 {
@@ -377,6 +429,13 @@ internal static partial class CycleWindows
                         g.FillPath(surface, path);
                         g.DrawPath(selected == i ? ring : border, path);
                     }
+                    if (workspaceId != null)
+                    {
+                        var body = cards[i];
+                        body.Offset(0, caption);
+                        TextRenderer.DrawText(g, (string)spaces[i]["processName"], font, body, ForeColor,
+                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+                    }
                     int inset = caption / 6;
                     var badge = new Rectangle(r.Left + inset, r.Top + inset, caption, caption - 2 * inset);
                     using (var outline = Outline(badge, 9))
@@ -384,8 +443,9 @@ internal static partial class CycleWindows
                         g.FillPath(selected == i ? highlight : surface, outline);
                         if (selected != i) g.DrawPath(border, outline);
                     }
-                    var name = (string)spaces[i]["name"];
-                    TextRenderer.DrawText(g, i < numberedCount ? name.Substring(1) : name, font, badge,
+                    var name = workspaceId != null ? (i + 1).ToString() : (string)spaces[i]["name"];
+                    if (workspaceId == null && i < numberedCount) name = name.Substring(1);
+                    TextRenderer.DrawText(g, name, font, badge,
                         selected == i ? onAccent : ForeColor, TextFormatFlags.HorizontalCenter |
                         TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
                     var close = CloseBounds(i);
@@ -470,7 +530,7 @@ internal static partial class CycleWindows
 
         protected override void WndProc(ref Message message)
         {
-            if (message.Msg != WorkspaceProtocol.OverviewDragMessage)
+            if (workspaceId != null || message.Msg != WorkspaceProtocol.OverviewDragMessage)
             {
                 base.WndProc(ref message);
                 return;
@@ -534,6 +594,19 @@ internal static partial class CycleWindows
                 return;
             }
             if (pressedClose == null) Choose(hit);
+        }
+
+        public void Advance(int steps)
+        {
+            if (switching || spaces.Length == 0) return;
+            selected = (selected + steps) % spaces.Length;
+            Invalidate();
+        }
+
+        public void AcceptSelection()
+        {
+            if (spaces.Length == 0) Close();
+            else Choose(selected);
         }
 
         private void Choose(int index)

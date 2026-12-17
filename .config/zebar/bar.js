@@ -6,7 +6,7 @@ import { paths } from './paths.js';
 const mouse = { menuOpen: 55, menuClose: 120, dragHover: 350, emptyFocus: 60 };
 const get = id => document.getElementById(id);
 const numbered = Array.from({ length: 10 }, (_, index) => String(index + 1));
-const special = ['W', 'A', 'S', 'D', 'I', 'O'];
+const special = ['W', 'A', 'S', 'D', 'Q', 'E'];
 const specialToggle = get('special');
 const specialMenu = get('special-workspaces');
 const providers = zebar.createProviderGroup({
@@ -368,6 +368,44 @@ function workspaceApps(container) {
   return (container.children ?? []).flatMap(workspaceApps);
 }
 
+let playback = [];
+
+function setPlayback(line) {
+  playback = [];
+  for (const entry of line.trim().split(' ').slice(1)) {
+    const [, encoded, handles, media = ''] = entry.split(':');
+    if (!encoded || handles == null) continue;
+    playback.push({
+      name: decodeURIComponent(encoded).toLowerCase(),
+      handles: new Set(handles.split(',').filter(Boolean)),
+      media: new Set(media.split(',').filter(Boolean)),
+    });
+  }
+  scheduleRender();
+}
+
+function playingWindows(wm) {
+  const playing = new Set();
+  if (!playback.length) return playing;
+  const workspaceOf = new Map();
+  for (const workspace of wm.allWorkspaces) {
+    for (const window of workspaceApps(workspace)) workspaceOf.set(window, workspace);
+  }
+  const windows = [...workspaceOf.keys()];
+  for (const session of playback) {
+    let matches = windows.filter(w => session.handles.has(String(w.handle)));
+    if (!matches.length) {
+      matches = windows.filter(w => w.processName?.toLowerCase().replace(/\.exe$/, '') === session.name);
+    }
+    // A shared process can play in multiple windows. Without title matches
+    // the meter cannot distinguish them, so focus should not pick a winner.
+    const identified = matches.filter(w => session.media.has(String(w.handle)));
+    if (!identified.length && new Set(matches.map(w => workspaceOf.get(w))).size > 1) continue;
+    for (const window of identified.length ? identified : matches) playing.add(window.id);
+  }
+  return playing;
+}
+
 const iconCache = new Map();
 
 // Fetch all uncached window icons in one short-lived call. The watcher
@@ -392,15 +430,16 @@ async function loadIcons(handles) {
   }
 }
 
-function updateIcons(button, apps, liveHandles, badges) {
-  // Keep alerts visible when the strip runs out of room.
-  const shown = [...apps].sort(([a], [b]) => Number(badges.has(b)) - Number(badges.has(a)));
+function updateIcons(button, apps, liveHandles, badges, playing) {
+  // Keep sounding apps and alerts visible when the strip runs out of room.
+  const priority = app => Number(playing.has(app)) * 2 + Number(badges.has(app));
+  const shown = [...apps].sort(([a], [b]) => priority(b) - priority(a));
   for (const [, handle] of shown) liveHandles.add(handle);
 
   // Provider updates include audio and network changes. Keep existing images
   // mounted unless the app list or a pending icon actually changed.
   const key = JSON.stringify([apps.size, ...shown.map(([app, handle]) =>
-    [app, handle, Boolean(iconCache.get(handle)), badges.get(app)])]);
+    [app, handle, Boolean(iconCache.get(handle)), badges.get(app), playing.has(app)])]);
   if (button.dataset.icons === key) return;
   button.dataset.icons = key;
   button.querySelector('.app-icons')?.remove();
@@ -420,6 +459,7 @@ function updateIcons(button, apps, liveHandles, badges) {
     }
     const wrapper = document.createElement('span');
     wrapper.className = 'app-icon';
+    if (playing.has(app)) wrapper.dataset.playing = 'true';
     const badge = badges.get(app);
     if (badge) wrapper.dataset.badge = badge;
     wrapper.append(item);
@@ -486,6 +526,8 @@ function render() {
     const tray = trayBadges(providers.outputMap.systray?.icons);
     const liveIds = new Set();
     const specialAlerts = new Map();
+    const specialPlaying = new Set();
+    const audible = playingWindows(glazewm);
     const specialBadges = new Map();
     const workspaces = new Map(glazewm.allWorkspaces.map(workspace => [workspace.name, workspace]));
     const liveHandles = new Set();
@@ -501,7 +543,9 @@ function render() {
       if (button.dataset.workspaceId !== (workspace?.id ?? '')) button.dataset.workspaceId = workspace?.id ?? '';
       const windows = workspace ? workspaceApps(workspace) : [];
       const apps = new Map();
+      const playing = new Set();
       for (const app of windows) {
+        if (app.processName && audible.has(app.id)) playing.add(app.processName);
         if (app.processName && !apps.has(app.processName)) apps.set(app.processName, String(app.handle ?? ''));
       }
       const hidden = numbered.includes(name) && !windows.length &&
@@ -522,12 +566,17 @@ function render() {
       if (button.getAttribute('aria-pressed') !== pressed) button.setAttribute('aria-pressed', pressed);
       const tooltip = [...apps.keys()].map(app => {
         const badge = badges.get(app);
-        return badge ? app + (badge === '•' ? ' (needs attention)' : ' (' + badge + ')') : app;
+        const label = playing.has(app) ? app + ' (playing audio)' : app;
+        return badge ? label + (badge === '•' ? ' (needs attention)' : ' (' + badge + ')') : label;
       }).join(', ') || 'Empty';
       if (button.title !== tooltip) button.title = tooltip;
       // Keep special icons cached between menu openings.
-      if (!hidden) updateIcons(button, apps, liveHandles, badges);
+      if (!hidden) updateIcons(button, apps, liveHandles, badges, playing);
       if (specialMenu.hidden && special.includes(name)) {
+        for (const app of playing) {
+          specialAlerts.set(app, apps.get(app));
+          specialPlaying.add(app);
+        }
         for (const [app, badge] of badges) {
           specialAlerts.set(app, apps.get(app));
           specialBadges.set(app, badge);
@@ -537,8 +586,8 @@ function render() {
     specialToggle.dataset.workspaceId = workspaces.get(activeSpecial)?.id ?? '';
     for (const id of pendingAttention) if (!liveIds.has(id)) pendingAttention.delete(id);
     // Expanded tabs display their own notifications.
-    specialToggle.classList.toggle('attention', specialAlerts.size > 0);
-    updateIcons(specialToggle, specialAlerts, liveHandles, specialBadges);
+    specialToggle.classList.toggle('attention', specialBadges.size > 0);
+    updateIcons(specialToggle, specialAlerts, liveHandles, specialBadges, specialPlaying);
 
     for (const handle of iconCache.keys()) {
       if (!liveHandles.has(handle)) iconCache.delete(handle);
@@ -855,6 +904,7 @@ async function watchAutoHide() {
       return;
     }
     if (event === 'wallpaper') return void updatePalette();
+    if (event === 'audio') return setPlayback(line);
     if (event === 'flash') return requestAttention(Number(handle));
     if (event === 'released') {
       void restoreTiling(Number(handle)).catch(error => console.warn('Workspace tiling:', error));
@@ -923,6 +973,7 @@ async function watchAutoHide() {
     }
   });
   watcher.onExit(() => {
+    setPlayback('audio');
     resetDrop();
     setState('pin');
   });

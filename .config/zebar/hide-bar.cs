@@ -7,7 +7,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
-internal static class HideBar
+internal static partial class HideBar
 {
     private const uint AddAppBar = 0;
     private const uint RemoveAppBar = 1;
@@ -114,21 +114,72 @@ internal static class HideBar
     private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y,
         int width, int height, uint flags);
 
-    private static void AlignDockedBar(IntPtr bar)
+    [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")]
+    private static extern bool SetWorkArea(uint action, uint parameter, ref Rect area, uint flags);
+
+    // Explorer can acknowledge ABM_SETPOS without updating rcWork after resume.
+    // Only replace the top edge of an otherwise unreserved display. Do not persist it.
+    private static bool ChangeTop(IntPtr monitor, int expected, int top)
     {
-        // During a restart Zebar can position itself at the work-area edge,
-        // immediately below its own reservation. Use physical monitor coordinates.
+        var info = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
+        if (!GetMonitorInfo(monitor, ref info) || info.WorkArea.Top != expected ||
+            top < info.Bounds.Top || top >= info.WorkArea.Bottom) return false;
+        var area = info.WorkArea;
+        area.Top = top;
+        return SetWorkArea(0x002F, 0, ref area, 2); // SPI_SETWORKAREA, SPIF_SENDCHANGE
+    }
+
+    // One watcher process owns one bar. Undo only a fallback it applied itself.
+    private static IntPtr fallbackMonitor;
+    private static Rect fallbackDock;
+
+    private static void ReleaseFallback()
+    {
+        if (fallbackMonitor == IntPtr.Zero) return;
+        ChangeTop(fallbackMonitor, fallbackDock.Bottom, fallbackDock.Top);
+        fallbackMonitor = IntPtr.Zero;
+    }
+
+    private static void AlignDockedBar(IntPtr bar, bool register = false)
+    {
+        // The shell can lose the reservation while the HWND survives sleep.
+        // Read fresh physical bounds each time, including on mixed-DPI displays.
         var info = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
         Rect rect;
-        if (!GetWindowRect(bar, out rect) ||
-            !GetMonitorInfo(MonitorFromWindow(bar, 0), ref info)) return;
-        var height = info.WorkArea.Top - info.Bounds.Top;
-        if (height <= 0 || rect.Top != info.WorkArea.Top ||
-            Math.Abs(rect.Bottom - rect.Top - height) > 2) return;
-
+        var monitor = MonitorFromWindow(bar, 0);
+        if (!GetWindowRect(bar, out rect) || !GetMonitorInfo(monitor, ref info)) return;
+        int height = rect.Bottom - rect.Top;
+        var dock = info.Bounds;
+        if (height <= 0 || height >= (dock.Bottom - dock.Top) / 2) return;
+        dock.Bottom = dock.Top + height;
+        if (fallbackMonitor != IntPtr.Zero && (fallbackMonitor != monitor ||
+            fallbackDock.Top != dock.Top || fallbackDock.Bottom != dock.Bottom))
+            ReleaseFallback();
+        if (register || info.WorkArea.Top != dock.Bottom)
+        {
+            var data = new AppBarData {
+                Size = Marshal.SizeOf(typeof(AppBarData)), Window = bar, Edge = 1, Bounds = dock
+            };
+            // ABM_NEW can report an existing registration with a stale rectangle.
+            // In either case negotiate the position without removing other appbars.
+            SHAppBarMessage(AddAppBar, ref data);
+            if (SHAppBarMessage(QueryAppBarPosition, ref data) != UIntPtr.Zero)
+            {
+                data.Bounds.Bottom = data.Bounds.Top + height;
+                if (SHAppBarMessage(SetAppBarPosition, ref data) != UIntPtr.Zero)
+                    dock = data.Bounds;
+            }
+            if (dock.Top == info.Bounds.Top && ChangeTop(monitor, dock.Top, dock.Bottom))
+            {
+                fallbackMonitor = monitor;
+                fallbackDock = dock;
+            }
+        }
+        if (rect.Left == dock.Left && rect.Right == dock.Right &&
+            rect.Top == dock.Top && rect.Bottom == dock.Bottom) return;
         const uint noZOrder = 4, noActivate = 16;
-        SetWindowPos(bar, IntPtr.Zero, rect.Left, info.Bounds.Top,
-            rect.Right - rect.Left, height, noZOrder | noActivate);
+        SetWindowPos(bar, IntPtr.Zero, dock.Left, dock.Top,
+            dock.Right - dock.Left, height, noZOrder | noActivate);
     }
 
     private static void Watch(IntPtr bar, int dragHover)
@@ -139,19 +190,19 @@ internal static class HideBar
         using (var toggle = new EventWaitHandle(false, EventResetMode.AutoReset, WorkspaceProtocol.AutoHide(bar), out created))
         {
             if (!created) return;
-            AlignDockedBar(bar);
             var eventThread = new Thread(() => WatchWindowEvents(bar, dragHover)) { IsBackground = true };
             eventThread.Start();
+            new Thread(() => Playback.WatchShared(processId, Notify)) { IsBackground = true }.Start();
             new Thread(WatchAppearance) { IsBackground = true }.Start();
-            // Recheck once after the shell finishes docking both monitors.
-            int startupTicks = 4;
+            // Wait for docking to settle. AutoHide owns this thread while unpinned.
             while (IsOwnedBy(bar, processId))
             {
-                if (toggle.WaitOne(250) && IsOwnedBy(bar, processId))
-                    AutoHide(bar, processId, toggle);
-                else if (startupTicks > 0 && --startupTicks == 0 && IsOwnedBy(bar, processId))
-                    AlignDockedBar(bar);
+                bool toggleRequested = toggle.WaitOne(1000);
+                if (!IsOwnedBy(bar, processId)) break;
+                if (toggleRequested) AutoHide(bar, processId, toggle);
+                else AlignDockedBar(bar);
             }
+            ReleaseFallback();
         }
     }
 
@@ -459,7 +510,10 @@ internal static class HideBar
             Edge = 1, // Top edge.
             Bounds = bounds
         };
-        if (SHAppBarMessage(RemoveAppBar, ref data) == UIntPtr.Zero) return;
+        if (SHAppBarMessage(RemoveAppBar, ref data) == UIntPtr.Zero && fallbackMonitor == IntPtr.Zero) return;
+        ReleaseFallback();
+        // A previous watcher may have restored this reservation before a restart.
+        if (bounds.Top == info.Bounds.Top) ChangeTop(monitor, bounds.Bottom, bounds.Top);
 
         var workspaceSignal = WorkspaceProtocol.SpecialSignal + monitor.ToInt64();
         var temporarilyRevealed = SpecialWorkspaceDisplayed(workspaceSignal);
@@ -550,14 +604,7 @@ internal static class HideBar
             if (IsOwnedBy(bar, processId))
             {
                 if (clipped) SetWindowRgn(bar, IntPtr.Zero, true);
-                // Restore the same top reservation that Zebar created for this HWND.
-                data.Bounds = bounds;
-                if (SHAppBarMessage(AddAppBar, ref data) != UIntPtr.Zero)
-                {
-                    SHAppBarMessage(QueryAppBarPosition, ref data);
-                    data.Bounds.Bottom = data.Bounds.Top + bounds.Bottom - bounds.Top;
-                    SHAppBarMessage(SetAppBarPosition, ref data);
-                }
+                AlignDockedBar(bar, true);
                 Notify("pin");
             }
         }

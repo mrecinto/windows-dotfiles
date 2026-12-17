@@ -8,7 +8,7 @@ internal static class WorkspaceProtocol
     public const string BarTitle = "Zebar - wallpaper-bar / bar";
     public const string BackdropTitle = "GlazeWM Scratchpad Backdrop";
     public const string HotkeysWindowTitle = "GlazeWM Scratchpad Hotkeys";
-    public const string SpecialWorkspaces = "WASDIO";
+    public const string SpecialWorkspaces = "WASDQE";
     public const int HotkeyMessage = 0x0312;
     public const int FocusWorkspaceMessage = 0x8057;
     public const int NewWorkspaceMessage = 0x8056;
